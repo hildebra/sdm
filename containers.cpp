@@ -765,7 +765,7 @@ Dereplicate::Dereplicate(OptContainer* cmdArgs, Filters* mf):
 			if (tmp.size() > 2) {
 				cerr << "Derep string " << xs[i] << " has to be two integers seqparated by \":\"\n"; exit(623);
 			}
-			// A bare number counts copies across all samples; "X:Y" needs X copies in each of Y samples.
+			// A bare number counts copies across all samples; "X:Y" needs X copies in total, found in at least Y samples.
 			DerepCopyRule rule{ atoll(tmp[0].c_str()), 0 };
 			if (tmp.size() == 2) {
 				rule.samples = atoi(tmp[1].c_str());//number of samples
@@ -780,7 +780,7 @@ Dereplicate::Dereplicate(OptContainer* cmdArgs, Filters* mf):
 	// Smallest total count any rule can pass with (-1: some rule accepts everything).
 	minCopiesFastFailThreshold = -1;
 	for (const DerepCopyRule& rule : minCopyRules) {
-		const int64_t needed = rule.copies * std::max(1, rule.samples);
+		const int64_t needed = rule.copies <= 0 ? 0 : std::max<int64_t>(rule.copies, rule.samples);
 		if (needed <= 0) {
 			minCopiesFastFailThreshold = -1;
 			break;
@@ -2309,23 +2309,20 @@ bool Dereplicate::pass_deprep_conditions(shared_ptr<DNAunique> d) {
 	if (minCopiesFastFailThreshold > 0 && d->totalSum() < static_cast<uint64_t>(minCopiesFastFailThreshold)) {
 		return false;
 	}
-	size_t topSamples = 0;
-	for (const DerepCopyRule& rule : minCopyRules) {
-		topSamples = std::max(topSamples, static_cast<size_t>(rule.samples));
-	}
-	// Per-sample counts; the largest topSamples come first, in descending order.
-	const vector<uint64_t> x = d->getDerepMapSort(topSamples);
+	// Non-zero per-sample counts (unsorted).
+	const vector<uint64_t> x = d->getDerepMapSort(0);
 	uint64_t sampleSum = 0;
 	for (uint64_t count : x) { sampleSum += count; }
-	if (x.empty()) { sampleSum = d->totalSum(); }
+	size_t nSamples = x.size();
+	if (x.empty()) {
+		sampleSum = d->totalSum();
+		nSamples = sampleSum > 0 ? 1 : 0;
+	}
 	for (const DerepCopyRule& rule : minCopyRules) {
 		if (rule.copies <= 0) { return true; }
-		if (rule.samples == 0) {// total across all samples
-			if (sampleSum >= static_cast<uint64_t>(rule.copies)) { return true; }
-		}
-		// X:Y -> the Y-th most abundant sample still has at least X copies
-		else if (x.size() >= static_cast<size_t>(rule.samples) &&
-			x[rule.samples - 1] >= static_cast<uint64_t>(rule.copies)) {
+		// X:Y -> X copies summed over all samples, seen in at least Y samples (as in sdm <= 3.54)
+		if (sampleSum >= static_cast<uint64_t>(rule.copies) &&
+			nSamples >= static_cast<size_t>(std::max(1, rule.samples))) {
 			return true;
 		}
 	}

@@ -221,7 +221,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //      reads, -DemultiBPperSR admission in input order), on one thread as on several; with
 //      -maxReadsPerOutput and -XfirstReadsWritten too (records counted at publication, 17.10.26).
 //      -maxReadsPerOutput with -o_fastq_noBC no longer crashes at the first file switch.
-static const char* sdm_version = "3.66";
+//3.67: 3.11.26: -min_derep_copies X:Y again means X copies in total, found in at least Y samples, as up to
+//      3.54 (LotuS default 8:1,4:2,3:3: 3:3 passes 1+1+1); 3.55-3.66 required X copies in each of Y samples.
+//      Minimum merge overlap back to 12 bp (16 since 3.61; still exact below 20 bp); new flag
+//      -minReadMergeBP <n> sets it and overrides MergeMinOverlap in the options file.
+//      Second tier without *RejectSeqWithoutFwdPrim again keeps reads lacking the forward primer as
+//      mid-quality (3.61-3.66 inherited RejectSeqWithoutFwdPrim T and failed them).
+static const char* sdm_version = "3.67";
 static const char* sdm_status = "beta";
 
 

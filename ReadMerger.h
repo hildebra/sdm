@@ -82,8 +82,8 @@ private:
     // Lengh of the seed
     const size_t seed_size_ = 5;
 
-    //Minimum overlap to consider read mergable (12 between 2024 and 2026-09; 16 before and since)
-    inline static std::atomic<unsigned> min_overlap_{16};
+    //Minimum overlap to consider read mergable (12 between 2024 and 2026-09, 16 in 3.61-3.66, 12 again since 3.67)
+    inline static std::atomic<unsigned> min_overlap_{12};
 
     // threshold of percent identity necessary to allow merge
     const float percent_identity_threshold_ = 0.9f;

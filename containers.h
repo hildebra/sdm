@@ -621,7 +621,8 @@ private:
 	bool b_pairedInput;
 	// -min_derep_copies: a sequence passes if any rule holds.
 	// "N": at least N copies in total across all samples (samples == 0).
-	// "X:Y": at least X copies in each of at least Y samples.
+	// "X:Y": at least X copies in total, found in at least Y samples (sdm <= 3.54 and >= 3.67;
+	// 3.55-3.66 required X copies in each of Y samples).
 	struct DerepCopyRule { int64_t copies; int samples; };
 	vector<DerepCopyRule> minCopyRules;
 	int64_t minCopiesFastFailThreshold;

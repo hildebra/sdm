@@ -183,7 +183,6 @@ Filters::Filters(OptContainer* cmdArgs1) :
     }
 
 	bool alt_bRequireRevPrimSet = false;
-	bool alt_bRequireFwdPrimSet = false;
 
 	string optF("");
 	if (cmdArgs->find("-options") != cmdArgs->end()) {
@@ -272,6 +271,15 @@ Filters::Filters(OptContainer* cmdArgs1) :
 	if ((*cmdArgs)["-XfirstReadsRead"] != "") {
 		firstXreadsR = parseOutputCount((*cmdArgs)["-XfirstReadsRead"], "-XfirstReadsRead");
 	}
+	// -minReadMergeBP (command line) wins over MergeMinOverlap (options file).
+	auto setMergeMinOverlap = [](const string& value, const string& name) {
+		if (!is_digits(value) || atoi(value.c_str()) < 8) {
+			throw std::invalid_argument(name + " must be an integer of at least 8 bases, not '" + value + "'");
+		}
+		ReadMerger::setMinOverlap(static_cast<unsigned>(atoi(value.c_str())));
+	};
+	const bool explicitMergeOverlap = cmdArgs->contains("-minReadMergeBP");
+	if (explicitMergeOverlap) { setMergeMinOverlap((*cmdArgs)["-minReadMergeBP"], "-minReadMergeBP"); }
 
 
 
@@ -503,11 +511,7 @@ Filters::Filters(OptContainer* cmdArgs1) :
 			}
 		}
 		else if (segs == "MergeMinOverlap") {
-			const int bases = atoi(segs2.c_str());
-			if (bases < 8 || !is_digits(segs2)) {
-				throw std::invalid_argument("MergeMinOverlap must be an integer of at least 8 bases, not '" + segs2 + "'");
-			}
-			ReadMerger::setMinOverlap(static_cast<unsigned>(bases));
+			if (!explicitMergeOverlap) { setMergeMinOverlap(segs2, "MergeMinOverlap"); }
 		}
 		else if (segs == "ExtensivePrimerChecks") {
 			if (segs2 == "T") {
@@ -532,7 +536,6 @@ Filters::Filters(OptContainer* cmdArgs1) :
 		}
 		else if (segs == "RejectSeqWithoutFwdPrim") {
 			if (addMod) {
-				alt_bRequireFwdPrimSet = true;
 				if (segs2 == "T") {
 					alt_bRequireFwdPrim = true;
 				}
@@ -615,7 +618,8 @@ Filters::Filters(OptContainer* cmdArgs1) :
 	//alternative options (mid qual filtering)
 	if (addModConf) {
 		if (!alt_bRequireRevPrimSet) { alt_bRequireRevPrim = bRequireRevPrim; }
-		if (!alt_bRequireFwdPrimSet) { alt_bRequireFwdPrim = bRequireFwdPrim; }
+		// No inheritance for the forward primer (as up to 3.54 and since 3.67): without
+		// *RejectSeqWithoutFwdPrim, a read missing it becomes mid-quality instead of failing.
 		if (cmdArgs->find("-o_fna") != cmdArgs->end() && (*cmdArgs)["-o_fna"].length() > 1) {
 			if (cmdArgs->find("-o_fna2") == cmdArgs->end()) {
 				(*cmdArgs)["-o_fna2"] = additionalFileName((*cmdArgs)["-o_fna"]);

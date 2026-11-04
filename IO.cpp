@@ -1623,7 +1623,7 @@ void printCmdsHelp(){//actually these are flags
 		 << " -o_dereplicate <file>          Dereplicated sequences (default format: fa)\n"
 		 << " -dere_size_fmt <0|1>           0: size=X; format; 1: _X format\n"
 		 << " -min_derep_copies <rule>       Minimum copies: N = N in total across samples;\n"
-		 << "                                X:Y = X in each of Y samples; e.g. 10:1,3:3 (any rule)\n"
+		 << "                                X:Y = X in total, found in >= Y samples; e.g. 10:1,3:3 (any rule)\n"
 		 << " -derep_map <file>              Parent abundance-map input for seed extension\n"
 		 << " -derep_reserve <n>             Reserve capacity for dereplication\n"
 		 << " -derepPerSR <0|1>              Dereplicate per mapping-file SequencingRun (default: 0)\n"
@@ -1648,6 +1648,8 @@ void printCmdsHelp(){//actually these are flags
          << "                              Disable merge_pairs_derep, merge_pairs_filter, and merge_pairs_demulti.\n"
          << " -derepSubclusterFasta <0|1>   Export exact single/pair FASTA; requires derepStoreDiffs=1 (default: 0)\n"
 		 << " -merge_pairs_filter/-merge_pairs_seed/-merge_pairs_demulti <0|1> Enable pair merging\n"
+		 << " -minReadMergeBP <n>            Minimum mate overlap (bases, >= 8) to merge pairs (default: 12;\n"
+		 << "                              overrides MergeMinOverlap in the options file)\n"
 		 << " -merge_pairs_derep <0|1>       Write merged dereplicates (.merg) and key them on the consensus\n"
 		 << "                              Without it, paired derep keys are R1 (the written sequence).\n"
 		 << " -noSearchWithMerge <value>     R1 derep keys even with -merge_pairs_derep; without that option,\n"
@@ -1756,7 +1758,7 @@ TrimStartNTs	0
 TruncateSequenceLength	-1
 
 # Minimum overlap (bases) for merging mates; overlaps below 20 must match exactly.
-MergeMinOverlap	16
+MergeMinOverlap	12
 
 # Use T/F for paired-read checks. IDs are always checked for synchronization.
 # AmpliconShortPE checks reverse primers on R1; MixedPairs checks swapped mates;
