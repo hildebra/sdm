@@ -69,6 +69,10 @@ Items 4 and 5 against that build:
 
 ### 2. libdeflate for BGZF
 
+Superseded on 2026-10-16 (3.66): ISA-L now compresses BGZF and reads all gzip input, and zstd
+was added; libdeflate and zlib are no longer used by sdm or its tests, `WITH_LIBDEFLATE` and
+`licenses/libdeflate-LICENSE` are gone ([compressed input and output](compression.md)).
+
 `compressBgzfBlock`, the CRC of stored blocks, and `inflateBgzfBlock` use libdeflate
 when `SDM_WITH_LIBDEFLATE` is defined.
 

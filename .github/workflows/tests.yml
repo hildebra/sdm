@@ -1,0 +1,72 @@
+# Builds sdm and runs every test suite (`make test`: C++ unit tests and the Perl
+# pipeline suites in tests/) in several configurations.
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  make-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: HTSlib
+            make: WITH_HTS=1 STATIC=0
+          - name: portable (no HTSlib)
+            make: WITH_HTS=0 STATIC=0
+          # Ubuntu's libisal-dev has no libisal.a: make deps builds static ISA-L and zstd.
+          - name: static portable (make deps)
+            make: WITH_HTS=0 STATIC=1
+            deps: true
+          - name: ASan + UBSan
+            make: >-
+              WITH_HTS=0 STATIC=0
+              CXXFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+              LDFLAGS="-fsanitize=address,undefined"
+            env: UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+          - name: TSan
+            make: >-
+              WITH_HTS=0 STATIC=0
+              CXXFLAGS="-O1 -g -fsanitize=thread"
+              LDFLAGS="-fsanitize=thread"
+            env: TSAN_OPTIONS=halt_on_error=1
+            # ThreadSanitizer fails with "unexpected memory mapping" under full ASLR.
+            prefix: setarch "$(uname -m)" -R
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make pkg-config cmake nasm \
+            libisal-dev libzstd-dev libhts-dev
+          g++ --version | head -1
+          perl -v | sed -n 2p
+
+      - name: Build static ISA-L and zstd
+        if: matrix.deps
+        run: make deps
+
+      - name: Build and run make test
+        run: env ${{ matrix.env }} ${{ matrix.prefix }} make -j"$(nproc)" ${{ matrix.make }} test
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ strategy.job-index }}
+          path: .build/*/test-logs/
+          if-no-files-found: ignore

@@ -7,16 +7,8 @@
 #include "InputStream.h"
 
 using namespace std;
-#include <thread>
-#include <chrono>
-#include <atomic>
 
-#if __has_include(<zlib.h>)
-#include <zlib.h>
-#define TEST_USE_ZLIB 1
-#else
-#define TEST_USE_ZLIB 0
-#endif
+#include "GzipTestUtil.h"
 
 int writeFile(const string &path, const string &content) {
     ofstream f(path, ios::binary);
@@ -26,104 +18,11 @@ int writeFile(const string &path, const string &content) {
     return 0;
 }
 
-int test_producer_consumer_interleaved() {
-    const string p = "tests/tmp_prodcons.txt";
-    // ensure file exists empty
-    writeFile(p, "");
-    const int N = 50;
-    // producer: append lines with a small delay
-    std::atomic<bool> producer_done(false);
-    std::thread producer([&]() {
-        for (int i = 0; i < N; ++i) {
-            ofstream f(p, ios::app | ios::binary);
-            string line = "L" + to_string(i) + "\n";
-            f.write(line.c_str(), (streamsize)line.size());
-            f.close();
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        producer_done.store(true);
-    });
-
-    // consumer: use ifbufstream in multithreaded mode
-    ifbufstream is(p, 64, true, false);
-    vector<string> got;
-    string s;
-    auto start = std::chrono::steady_clock::now();
-    while ((int)got.size() < N) {
-        if (!is.getlines(s)) {
-            // wait briefly for producer to produce more
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            // timeout guard
-            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) break;
-            continue;
-        }
-        got.push_back(s);
-        // small timeout guard
-        if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) break;
-    }
-
-    producer.join();
-    if ((int)got.size() != N) {
-        cerr << "test_producer_consumer_interleaved: expected "<<N<<" lines, got "<<got.size()<<"\n";
-        return 1;
-    }
-    for (int i = 0; i < N; ++i) {
-        string expect = "L" + to_string(i);
-        if (got[i] != expect) { cerr << "test_producer_consumer_interleaved: mismatch at "<<i<<" got '"<<got[i]<<"' expected '"<<expect<<"'\n"; return 1; }
-    }
-    return 0;
-}
-
-int test_truncate_during_read() {
-    const string p = "tests/tmp_trunc.txt";
-    // create a file with many lines
-    const int TOTAL = 200;
-    {
-        ofstream f(p, ios::binary);
-        for (int i = 0; i < TOTAL; ++i) {
-            string line = "X" + to_string(i) + "\n";
-            f.write(line.c_str(), (streamsize)line.size());
-        }
-    }
-
-    ifbufstream is(p, 64, true, false);
-    string s;
-    vector<string> got;
-
-    // start a thread that truncates the file after some reads
-    std::atomic<bool> trunc_done(false);
-    std::thread truncator([&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        // truncate file to zero
-        ofstream f(p, ios::trunc | ios::binary);
-        f.close();
-        trunc_done.store(true);
-    });
-
-    // read until EOF or timeout
-    auto start = std::chrono::steady_clock::now();
-    while (true) {
-        if (!is.getlines(s)) break;
-        got.push_back(s);
-        if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) break;
-    }
-
-    truncator.join();
-    // We expect that we read at least some lines before truncate, and no crash occurred
-    if (got.empty()) { cerr << "test_truncate_during_read: expected some lines before truncate, got 0\n"; return 1; }
-    return 0;
-}
-
-#if TEST_USE_ZLIB
 int test_gzip_read() {
     const string p = "tests/tmp_gz.txt.gz";
     string content = "gline1\ngline2\n";
-    // write gzip compressed file using zlib
-    gzFile gz = gzopen(p.c_str(), "wb");
-    if (!gz) { cerr<<"test_gzip_read: gzopen failed\n"; return 1; }
-    int written = gzwrite(gz, content.c_str(), (unsigned)content.size());
-    gzclose(gz);
-    if (written != (int)content.size()) { cerr<<"test_gzip_read: gzwrite failed\n"; return 1; }
+    // write a gzip compressed file (ISA-L, GzipTestUtil.h)
+    gzip_test::WriteFile(p, gzip_test::Compress(content));
 
     // open with ifbufstream; InputStream.h needs to be compiled with gzip read support for this to work
     ifbufstream is(p, 64, false, false);
@@ -134,7 +33,6 @@ int test_gzip_read() {
     if (s != "gline2") { cerr<<"test_gzip_read: expected 'gline2' got '"<<s<<"'\n"; return 1; }
     return 0;
 }
-#endif
 
 int test_small_file() {
     const string p = "tests/tmp_small.txt";
@@ -213,9 +111,7 @@ int main() {
         {"eof_without_newline", test_eof_without_newline},
         {"get4lines", test_get4lines}
     };
-#if TEST_USE_ZLIB
     tests.push_back({"gzip_read", test_gzip_read});
-#endif
     // ifbufstream reads immutable sequencing files; live append/truncate behavior is outside its contract.
 
     int fails = 0;

@@ -14,12 +14,16 @@ Output filenames and report settings are command-line options. Filtering thresho
 | `-o_fastq2 <file>` | Additional FASTQ file for the less stringent filtering tier. |
 | `-o_fna2 <file>`, `-o_qual2 <file>` | Additional FASTA and quality files for the less stringent tier. |
 | `-o_demultiplex <directory>` | One set of FASTQ files per sample; the directory must already exist. |
-| `-o_demultiplex_gz <0 or 1>` | Set to `1` to compress per-sample output with gzip. |
-| `-o_gzi <0 or 1>` | Set to `1` to write a `.gzi` block index next to every gzip output (BGZF). Off by default; the index only speeds up parallel re-reading by sdm and would otherwise clutter per-sample directories. |
+| `-o_demultiplex_gz <0 or 1>` | Set to `1` to compress per-sample output with gzip (BGZF). |
+| `-o_gzi <0 or 1>` | Set to `1` to write a `.gzi` block index next to every gzip output (BGZF), as `bgzip -i` does, for tools that seek in it (`samtools faidx`, `bgzip -b`). Off by default: sdm reads BGZF in parallel without one, and it would clutter per-sample directories. |
 | `-o_dereplicate <file>` | Dereplicated sequences; see [dereplication](workflows.md#dereplication). |
 | `-o_fastq_noBC <file>` | Reads for which no barcode was detected. |
 
 The `2` suffix on output options means a **second filtering tier**, not read 2 of a pair. See [alternate thresholds](options.md#a-second-filtering-tier).
+
+An output file named `*.gz` or `*.gzip` is written as BGZF (gzip that any gzip reader reads, in independent blocks of 64 KB), one named `*.zst` or `*.zstd` as zstd frames of 1 MiB each; other names are written uncompressed. See [compressed input and output](compression.md).
+
+Output files are byte-identical for any `-threads`: reads are written in input order, block by block, and mid-quality reads that dereplication withholds follow the other reads of their block. With `-maxReadsPerOutput` and `-XfirstReadsWritten`, records are counted in input order too, so file boundaries and the reads within a limit do not depend on `-threads` ([details](multithreading-fixes.md#fix-2026-10-16-input-ordered-output)).
 
 ### Paired output
 

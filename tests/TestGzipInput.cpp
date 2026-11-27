@@ -15,7 +15,9 @@
 #include <string>
 #include <vector>
 
-#include <zlib.h>
+#include <zstd.h>
+
+#include "GzipTestUtil.h"
 
 // DNA_trans comes from DNAconsts.o (linked by the Makefile test rule).
 
@@ -84,13 +86,7 @@ void writePlain(const fs::path& path, const std::string& data) {
 }
 
 void writeGzip(const fs::path& path, const std::string& data) {
-    gzFile output = gzopen(path.string().c_str(), "wb");
-    require(output != nullptr, "gzopen failed for " + path.string());
-    const int written = gzwrite(
-        output, data.data(), static_cast<unsigned>(data.size()));
-    const int closeResult = gzclose(output);
-    require(written == static_cast<int>(data.size()), "gzwrite failed");
-    require(closeResult == Z_OK, "gzclose failed");
+    gzip_test::WriteFile(path, gzip_test::Compress(data));
 }
 
 void writeBgzf(const fs::path& path, const std::string& data) {
@@ -119,6 +115,33 @@ std::string readAll(std::unique_ptr<std::istream> input) {
     return result;
 }
 
+void writeZstd(const fs::path& path, const std::string& data) {
+    std::string out(ZSTD_compressBound(data.size()), '\0');
+    const size_t written = ZSTD_compress(out.data(), out.size(), data.data(), data.size(), 3);
+    require(!ZSTD_isError(written), "ZSTD_compress failed");
+    out.resize(written);
+    writePlain(path, out);
+}
+
+// What reading the file throws (empty if nothing), and the bytes read before it.
+std::string readError(const fs::path& path, std::string& before, bool parallel = true) {
+    before.clear();
+    try {
+        auto input = openInputFile(path.string(), std::ios::in, 4096, parallel);
+        std::array<char, 32768> buffer{};
+        for (;;) {
+            input->read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            before.append(buffer.data(), static_cast<size_t>(input->gcount()));
+            if (input->eof()) {
+                return "";
+            }
+        }
+    }
+    catch (const std::exception& error) {
+        return error.what();
+    }
+}
+
 void testOrdinaryGzip(const fs::path& directory) {
     const std::string data = makeFixture(150000);
     const fs::path path = directory / "ordinary.gzip";
@@ -126,9 +149,22 @@ void testOrdinaryGzip(const fs::path& directory) {
     require(readAll(openInputFile(path.string())) == data,
         "ordinary gzip did not round-trip");
     require(!inputFileUsesParallelBgzf(*openInputFile(path.string())),
-        "ordinary gzip without an index should stay sequential");
+        "ordinary gzip is no BGZF");
 }
 
+// What reading the whole file gives, with what it wrote to stderr; fails on an error.
+std::string readWarned(const fs::path& path, std::string& warning, bool parallel = true) {
+    CerrCapture capture;
+    std::string error;
+    std::string text;
+    error = readError(path, text, parallel);
+    warning = capture.str();
+    require(error.empty(), "reading " + path.string() + " failed: " + error);
+    return text;
+}
+
+// A truncated file reads up to the cut with a warning naming the file (as sdm 3.65 read
+// it): here all of its content, as only the trailer (CRC-32 and length) is cut off.
 void testTruncatedGzipWarns(const fs::path& directory) {
     const std::string data = makeFixture(190000);
     const fs::path path = directory / "truncated.gz";
@@ -138,11 +174,37 @@ void testTruncatedGzipWarns(const fs::path& directory) {
     bytes.resize(bytes.size() - 8);
     writeBytes(path, bytes);
 
-    CerrCapture capture;
-    const std::string recovered = readAll(openInputFile(path.string()));
-    require(recovered == data, "truncated gzip did not return recovered data");
-    require(capture.str().find("truncated gzip input") != std::string::npos,
-        "truncated gzip did not produce a warning");
+    for (const bool parallel : {true, false}) {
+        std::string warning;
+        require(readWarned(path, warning, parallel) == data, "truncated gzip did not give the data before the cut");
+        require(warning.find("damaged compressed input") != std::string::npos &&
+                warning.find("truncated file?") != std::string::npos &&
+                warning.find(path.string()) != std::string::npos,
+            "truncated gzip did not warn naming the file: " + warning);
+    }
+
+    // Cut in the middle: a prefix of the content, one warning.
+    bytes.resize(bytes.size() / 2);
+    writeBytes(path, bytes);
+    std::string warning;
+    const std::string prefix = readWarned(path, warning);
+    require(!prefix.empty() && prefix.size() < data.size() && data.compare(0, prefix.size(), prefix) == 0,
+        "a gzip file cut in half did not give a prefix of its content");
+    require(warning.find("Warning:") == warning.rfind("Warning:"), "a cut gzip file warned more than once");
+}
+
+// What follows a gzip member must be a member: a damaged second header (or other data)
+// ends the file there with a warning, after the first member's content.
+void testDataAfterAMemberWarns(const fs::path& directory) {
+    const std::string first = makeFixture(50000), second = makeFixture(30000);
+    std::string damaged = gzip_test::Compress(second);
+    damaged[1] = 'X';
+    const fs::path path = directory / "damaged-second-header.gz";
+    gzip_test::WriteFile(path, gzip_test::Compress(first) + damaged);
+    std::string warning;
+    require(readWarned(path, warning) == first, "the member before a damaged header was not read");
+    require(warning.find("is no gzip member") != std::string::npos,
+        "a damaged second member header did not warn: " + warning);
 }
 
 void testCorruptGzipStillFails(const fs::path& directory) {
@@ -154,47 +216,44 @@ void testCorruptGzipStillFails(const fs::path& directory) {
     bytes[bytes.size() - 8] ^= 0x80;
     writeBytes(path, bytes);
 
-    bool failed = false;
-    try {
-        (void)readAll(openInputFile(path.string()));
+    std::string before;
+    const std::string error = readError(path, before);
+    require(error.find("Could not read input file") != std::string::npos &&
+            error.find(path.string()) != std::string::npos,
+        "CRC-corrupt gzip should remain a hard data error naming the file: " + error);
+
+    // Corrupt deflate data in the middle (bytes already read may be wrong): an error too.
+    bytes[bytes.size() - 8] ^= 0x80;
+    for (size_t i = bytes.size() / 2; i < bytes.size() / 2 + 16; ++i) {
+        bytes[i] ^= 0x5a;
     }
-    catch (const std::exception&) {
-        failed = true;
-    }
-    require(failed, "CRC-corrupt gzip should remain a hard data error");
+    writeBytes(path, bytes);
+    require(!readError(path, before).empty(), "corrupt deflate data should remain a hard data error");
 }
 
-void testIndexedParallelBgzf(const fs::path& directory) {
+// BGZF is inflated on several threads without an index; parallel=false reads it on
+// one, and a .gzi next to it (stale or not) does not matter.
+void testParallelBgzf(const fs::path& directory) {
     const std::string data = makeFixture(620000);
-    const fs::path path = directory / "indexed.fastq.gz";
+    const fs::path path = directory / "blocks.fastq.gz";
     writeBgzf(path, data);
-    require(fs::exists(path.string() + ".gzi"), "BGZF writer did not create .gzi");
+    writeBytes(path.string() + ".gzi", std::vector<uint8_t>{1, 0, 0, 0, 0, 0, 0, 0});
 
     auto parallel = openInputFile(path.string(), std::ios::in, 4096, true);
     require(inputFileUsesParallelBgzf(*parallel),
-        "valid indexed BGZF did not select the parallel reader");
+        "BGZF did not select the parallel reader");
     require(readAll(std::move(parallel)) == data,
-        "parallel indexed BGZF did not preserve block order");
+        "parallel BGZF did not preserve block order");
 
     auto sequential = openInputFile(path.string(), std::ios::in, 4096, false);
     require(!inputFileUsesParallelBgzf(*sequential),
-        "parallel=false should select sequential gzip");
+        "parallel=false should read BGZF on one thread");
     require(readAll(std::move(sequential)) == data,
-        "sequential BGZF fallback did not round-trip");
-
-    writeBytes(path.string() + ".gzi", std::vector<uint8_t>{
-        1, 0, 0, 0, 0, 0, 0, 0
-    });
-    CerrCapture capture;
-    auto fallback = openInputFile(path.string(), std::ios::in, 4096, true);
-    require(!inputFileUsesParallelBgzf(*fallback),
-        "invalid .gzi should fall back to sequential gzip");
-    require(readAll(std::move(fallback)) == data,
-        "invalid-index fallback did not round-trip");
-    require(capture.str().find("falling back to sequential gzip") != std::string::npos,
-        "invalid .gzi fallback did not produce a warning");
+        "sequential BGZF did not round-trip");
 }
 
+// A BGZF file cut at a block boundary lacks its end-of-file block: all its blocks are
+// read, with a warning, on one thread and on several.
 void testMissingBgzfEofWarns(const fs::path& directory) {
     const std::string data = makeFixture(310000);
     const fs::path path = directory / "missing-eof.gz";
@@ -204,14 +263,46 @@ void testMissingBgzfEofWarns(const fs::path& directory) {
     bytes.resize(bytes.size() - 28);
     writeBytes(path, bytes);
 
-    CerrCapture capture;
-    auto input = openInputFile(path.string(), std::ios::in, 4096, true);
-    require(inputFileUsesParallelBgzf(*input),
-        "complete indexed blocks should remain parallel without BGZF EOF");
-    require(readAll(std::move(input)) == data,
-        "BGZF without EOF did not return recovered data");
-    require(capture.str().find("EOF marker is missing") != std::string::npos,
-        "missing BGZF EOF did not produce a warning");
+    for (const bool parallel : {true, false}) {
+        std::string warning;
+        require(readWarned(path, warning, parallel) == data, "BGZF without its end-of-file block lost data");
+        require(warning.find("end-of-file block is missing") != std::string::npos,
+            "BGZF without its end-of-file block did not warn: " + warning);
+    }
+}
+
+// The format is told from the first bytes, not the name: zstd, gzip named as plain
+// text, and plain text named .gz.
+void testFormatByContent(const fs::path& directory) {
+    const std::string data = "@r1\nACGT\n+\nIIII\n" + makeFixture(70000);
+    const fs::path zstd = directory / "reads.fq.zst";
+    writeZstd(zstd, data);
+    require(readAll(openInputFile(zstd.string())) == data, "zstd input did not round-trip");
+    const fs::path hidden = directory / "gzip-named.txt";
+    writeGzip(hidden, data);
+    require(readAll(openInputFile(hidden.string())) == data, "gzip named .txt was not inflated");
+    const fs::path plain = directory / "plain-named.fq.gz";
+    writePlain(plain, data);
+    require(readAll(openInputFile(plain.string())) == data, "plain text named .gz was not read as it is");
+
+    std::vector<uint8_t> cut = readBytes(zstd);
+    cut.resize(cut.size() / 2);
+    const fs::path cutPath = directory / "cut.fq.zst";
+    writeBytes(cutPath, cut);
+    std::string warning;
+    const std::string prefix = readWarned(cutPath, warning);
+    require(data.compare(0, prefix.size(), prefix) == 0 &&
+            warning.find("the file ends inside zstd frame 1") != std::string::npos,
+        "a cut zstd file did not read as a prefix with a warning: " + warning);
+
+    bool missing = false;
+    try {
+        (void)openInputFile((directory / "no-such-file.fq.gz").string());
+    }
+    catch (const std::exception& e) {
+        missing = std::string(e.what()).find("Could not open input file") != std::string::npos;
+    }
+    require(missing, "a missing input file did not fail to open");
 }
 
 void testExactBufferEof(const fs::path& directory) {
@@ -231,6 +322,14 @@ void testGzipSuffixDetection(const fs::path& directory) {
     writeGzip(path, "@r1\nACGT\n+\nIIII\n");
     require(detectSeqFmt(path.string()) == "-i_fastq",
         ".fastq.gzip suffix was not recognized as FASTQ");
+    const fs::path zstd = directory / "reads.fna.zst";
+    writeZstd(zstd, ">r1\nACGT\n");
+    require(detectSeqFmt(zstd.string()) == "-i_fna",
+        ".fna.zst suffix was not recognized as FASTA");
+    const fs::path unnamed = directory / "reads.zstd-content";
+    writeZstd(unnamed, "@r1\nACGT\n+\nIIII\n");
+    require(detectSeqFmt(unnamed.string()) == "-i_fastq",
+        "zstd FASTQ without a suffix was not recognized by its content");
 }
 
 } // namespace
@@ -238,16 +337,17 @@ void testGzipSuffixDetection(const fs::path& directory) {
 int main() {
     try {
         ThreadPool::configure_gzip(4);
-        setBgzfIndexOutput(true); // the indexed-input tests need the writer's .gzi
         const fs::path directory =
             fs::temp_directory_path() / "sdm_gzip_input_tests";
         fs::create_directories(directory);
 
         testOrdinaryGzip(directory);
         testTruncatedGzipWarns(directory);
+        testDataAfterAMemberWarns(directory);
         testCorruptGzipStillFails(directory);
-        testIndexedParallelBgzf(directory);
+        testParallelBgzf(directory);
         testMissingBgzfEofWarns(directory);
+        testFormatByContent(directory);
         testExactBufferEof(directory);
         testGzipSuffixDetection(directory);
 

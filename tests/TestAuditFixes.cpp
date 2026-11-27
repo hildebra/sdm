@@ -516,9 +516,13 @@ void testShortOverlapMergesNeedExactMatch() {
         return make_pair(derepRead(amplicon.substr(0, 100), "m/1", 40, true), derepRead(second, "m/2", 40, true));
     };
     ReadMerger merger;
-    check(ReadMerger::minOverlap() == 16, "default minimum overlap is 16 bases");
-    auto [r1a, r2a] = mates(14, false);
-    check(!merger.findSeedForMerge(r1a, r2a), "a 14 base overlap is below the minimum");
+    check(ReadMerger::minOverlap() == 12, "default minimum overlap is 12 bases");
+    auto [r1a, r2a] = mates(10, false);
+    check(!merger.findSeedForMerge(r1a, r2a), "a 10 base overlap is below the minimum");
+    auto [r1e, r2e] = mates(14, false);
+    check(merger.findSeedForMerge(r1e, r2e), "an exact 14 base overlap merges");
+    auto [r1f, r2f] = mates(14, true);
+    check(!merger.findSeedForMerge(r1f, r2f), "a 14 base overlap with a mismatch does not merge");
     auto [r1b, r2b] = mates(18, false);
     check(merger.findSeedForMerge(r1b, r2b), "an exact 18 base overlap merges");
     auto [r1c, r2c] = mates(18, true);
@@ -527,7 +531,33 @@ void testShortOverlapMergesNeedExactMatch() {
     check(merger.findSeedForMerge(r1d, r2d), "a 40 base overlap tolerates a mismatch");
     ReadMerger::setMinOverlap(20);
     check(!merger.findSeedForMerge(r1b, r2b), "MergeMinOverlap raises the minimum");
-    ReadMerger::setMinOverlap(16);
+    ReadMerger::setMinOverlap(12);
+}
+
+void testMinReadMergeBPOption() {
+    // -minReadMergeBP sets the minimum merge overlap and wins over MergeMinOverlap in the options file.
+    const string optionsPath = scratchPath("merge_overlap_options.txt");
+    { std::ofstream file(optionsPath); file << "MergeMinOverlap\t12\n"; }
+    auto build = [&](const string& flag, bool withOptionsFile) {
+        OptContainer options;
+        options["-sample_sep"] = "___"; options["-i_qual_offset"] = "33"; options["-o_qual_offset"] = "33";
+        options["-5PR1cut"] = "0"; options["-5PR2cut"] = "0"; options["-logLvsQ"] = ""; options["-GoldenAxe"] = "0";
+        if (withOptionsFile) { options["-options"] = optionsPath; }
+        if (!flag.empty()) { options["-minReadMergeBP"] = flag; }
+        Filters filters(&options);
+    };
+    build("", true);
+    check(ReadMerger::minOverlap() == 12, "MergeMinOverlap from the options file applies");
+    build("20", true);
+    check(ReadMerger::minOverlap() == 20, "-minReadMergeBP overrides the options file");
+    build("24", false);
+    check(ReadMerger::minOverlap() == 24, "-minReadMergeBP applies without an options file");
+    bool raised = false;
+    try { build("7", false); }
+    catch (const std::invalid_argument&) { raised = true; }
+    check(raised, "-minReadMergeBP below 8 is rejected");
+    ReadMerger::setMinOverlap(12);
+    std::remove(optionsPath.c_str());
 }
 
 void testBetterPrefersCleanOverlap() {
@@ -628,6 +658,7 @@ int main(int argc, char** argv) {
         {"threadpool_worker_submit_inline", testThreadPoolWorkerSubmitRunsInline},
         {"partition_pool_after_enqueue_failure", testPartitionPoolAfterEnqueueFailure},
         {"short_overlap_merges_exact", testShortOverlapMergesNeedExactMatch},
+        {"min_read_merge_bp_option", testMinReadMergeBPOption},
         {"better_prefers_clean_overlap", testBetterPrefersCleanOverlap},
 #if defined(__linux__)
         {"output_finalize_failure_fatal", testOutputFinalizeFailureIsFatal},

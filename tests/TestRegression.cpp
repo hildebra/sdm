@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -213,6 +214,63 @@ void testQualityMathBoundsAndFractionalWindow() {
         "fractional quality-window thresholds must not be truncated to zero");
 }
 
+// Independent double-precision Poisson-binomial reference for DNA::binomialFilter:
+// the interpolated error count at which P(errors <= e) first exceeds 1 - alpha.
+double binomialReference(const vector<qual_score>& qualities, int maxErr, double alpha) {
+    const int rows = maxErr + 3;
+    vector<double> errors(rows, 0.0);
+    errors[0] = 1.0;
+    for (const qual_score quality : qualities) {
+        const double p = pow(10.0, -quality / 10.0);
+        for (int e = rows - 1; e > 0; --e) { errors[e] = errors[e] * (1 - p) + errors[e - 1] * p; }
+        errors[0] *= 1 - p;
+    }
+    double previous = 0.0, accumulated = errors[0];
+    int e = 0;
+    while (accumulated <= 1 - alpha && e < rows - 1) {
+        previous = accumulated;
+        accumulated += errors[++e];
+    }
+    if (e == 0) { return 0.0; }
+    return max(0.0, (e - 1) + ((1 - alpha) - previous) / (accumulated - previous));
+}
+
+void testBinomialErrorModel() {
+    // BinErrorModelAlpha: the column kernel (maxErr + 3 <= 16 rows) and the
+    // row-wise recurrence must agree exactly, and both with the reference.
+    std::mt19937_64 rng(2026100905);
+    const float alphas[] = {0.001f, 0.01f, 0.05f, 0.1f, 0.5f};
+    int inaccurate = 0, pathMismatches = 0, pathComparisons = 0;
+    for (int trial = 0; trial < 2000; ++trial) {
+        const int length = 3 + static_cast<int>(rng() % 400);
+        const int lowest = trial % 3 == 0 ? 2 : 15;
+        vector<qual_score> qualities(static_cast<size_t>(length));
+        for (auto& quality : qualities) { quality = static_cast<qual_score>(lowest + rng() % (41 - lowest)); }
+        DNA read(string(static_cast<size_t>(length), 'A'), "binomial_read");
+        read.setQual(qualities);
+        check(read.seal(), "binomial test DNA should seal successfully");
+        const float alpha = alphas[rng() % 5];
+        const int maxErr = static_cast<int>(rng() % 14);
+        const float columns = read.binomialFilter(maxErr, alpha);
+        const double reference = binomialReference(qualities, maxErr, alpha);
+        inaccurate += fabs(columns - reference) > 1e-3 * max(1.0, reference);
+        if (reference < maxErr) { // the quantile is reached before either row cap
+            ++pathComparisons;
+            pathMismatches += read.binomialFilter(20, alpha) != columns;
+        }
+    }
+    check(inaccurate == 0, "binomial expected errors must match a double-precision Poisson-binomial reference");
+    check(pathComparisons > 500 && pathMismatches == 0,
+        "the binomial column kernel and the row-wise recurrence must give identical results");
+    DNA shortRead("AC", "short_binomial_read");
+    shortRead.setQual({2, 2});
+    DNA disabled(string(100, 'A'), "disabled_binomial_read");
+    disabled.setQual(vector<qual_score>(100, 2));
+    check(shortRead.seal() && disabled.seal() && shortRead.binomialFilter(2, 0.05f) == 0.f &&
+        disabled.binomialFilter(2, -1.f) == 0.f,
+        "reads below three bases and alpha -1 must not be modeled");
+}
+
 void testLazyHeadersAndPhysicalTrimming() {
     auto dna = makeDNA("ACGTACGTACGT", string(90, 'h') + " description");
     const string original = dna->getOldId();
@@ -399,6 +457,30 @@ void testDerepSnapshotsRetainAllSubgroups() {
     second->getMerge()->cutSeqPseudo(2);
     check(groups[10]->getMerge()->length() == 6,
         "merged output trimming must not mutate live subgroup attachments");
+}
+
+void testDerepRejectedReadNeverRepresents() {
+    // Merged search keys admit a filter-rejected R1 (an N the mate corrects) for
+    // its counts. An N under the first merge seeds shifts its merge offset, so it
+    // opens its own subgroup, which may then hold most of the key's reads.
+    auto passing = makeDNA("ACGTACGT", "passing"); passing->setPassed(true);
+    auto rejected = makeDNA("ACGTNCGT", "rejected"); rejected->failed();
+    for (bool fasta : {true, false}) {
+        DNAuniqSet groups;
+        groups.addObservation(passing, nullptr, nullptr, 5, 0, fasta, false);
+        for (int i = 0; i < 3; ++i) { groups.addObservation(rejected, nullptr, nullptr, 9, 0, fasta, false); }
+        auto selected = groups.best(true, !fasta);
+        check(selected->getSequence() == "ACGTACGT" && selected->isGreenQual() && selected->totalSum() == 4,
+            "a more abundant subgroup of rejected reads must count but never supply the representative");
+        // Lower quality than the rejected representative (whoIsBetter alone keeps that), yet it passed.
+        auto later = makeDNA("ACGTACGA", "later"); later->setAllQual(5); later->setPassed(true);
+        groups.addObservation(later, nullptr, nullptr, 9, 0, fasta, false);
+        check(groups[9]->getSequence() == "ACGTACGA" && groups[9]->isGreenQual(),
+            "the first passing read must replace a rejected subgroup representative");
+        selected = groups.best(true, !fasta);
+        check(selected->getSequence() == "ACGTACGA" && selected->totalSum() == 5,
+            "a subgroup with a passing representative competes by abundance again");
+    }
 }
 
 void testMergedDerepQualityEvidence() {
@@ -1303,6 +1385,129 @@ void testMergeIdentityCutoff() {
         "a mismatch count above the inclusive limit should still be rejected early");
     check(merger.percentIdentity(string_view(reference), string_view(oneMismatch), 1) > 0.9,
         "both percent-identity overloads should use the same inclusive mismatch semantics");
+}
+
+void testPercentIdentityMatchesNaiveCount() {
+    // Lengths cross the 32-byte steps of the AVX2 mismatch kernel.
+    std::mt19937_64 rng(2026100903);
+    int mismatched = 0;
+    for (int trial = 0; trial < 50000; ++trial) {
+        const int length = static_cast<int>(rng() % 140);
+        string a(static_cast<size_t>(length), 'A');
+        for (char& base : a) { base = "ACGTN"[rng() % 5]; }
+        string b = a;
+        for (int flips = length ? static_cast<int>(rng() % (length / 4 + 2)) : 0; flips > 0; --flips) {
+            char& base = b[rng() % length];
+            base = base == 'A' ? 'G' : 'A';
+        }
+        int differences = 0;
+        for (int i = 0; i < length; ++i) { differences += a[i] != b[i]; }
+        const int limit = static_cast<int>(rng() % (length + 2)) - 1; // -1: no limit
+        const double expected = length == 0 ? 0.0
+            : differences > (limit < 0 ? length : limit) ? -1.0 : double(length - differences) / length;
+        mismatched += ReadMerger::percentIdentity(a.data(), b.data(), length, limit) != expected;
+    }
+    check(mismatched == 0, "percentIdentity must equal a naive mismatch count at every length and limit");
+}
+
+void testMergeRandomizedOracle() {
+    // Inward-facing mates of random amplicons: ordinary overlaps, read-through
+    // into adapters and overlaps around MergeMinOverlap, with substitutions that
+    // carry low qualities. Accepted consensus bases and qualities must follow from
+    // the mates; acceptance must follow the overlap-length and mismatch rules.
+    std::mt19937_64 rng(2026100901);
+    auto bases = [&](int n) { string s; while (n-- > 0) { s += "ACGT"[rng() % 4]; } return s; };
+    auto chance = [&](double p) { return std::uniform_real_distribution<>(0.0, 1.0)(rng) < p; };
+    ReadMerger merger;
+    const int minOverlap = static_cast<int>(ReadMerger::minOverlap());
+    int accepted = 0, rejected = 0, wrong = 0, missed = 0, spurious = 0;
+    for (int trial = 0; trial < 4000; ++trial) {
+        const int ampliconLength = 40 + static_cast<int>(rng() % 440);
+        const string amplicon = bases(ampliconLength);
+        int readLength;
+        switch (trial % 4) {
+        case 2: readLength = ampliconLength + 1 + static_cast<int>(rng() % 60); break;
+        case 3: readLength = (ampliconLength + 4 + static_cast<int>(rng() % (2 * minOverlap))) / 2; break;
+        default:
+            readLength = (ampliconLength + minOverlap + 1 +
+                static_cast<int>(rng() % (ampliconLength - minOverlap + 1))) / 2;
+        }
+        if (readLength < 20) { continue; } // findSeedForMerge needs 20 bases
+        const bool errors = trial % 2 == 0;
+        // R1 and R2 (in amplicon orientation) in amplicon coordinates. R2 starts at
+        // start2, before the amplicon when read-through mates carry adapter tails.
+        const int start2 = ampliconLength - readLength;
+        string first = readLength <= ampliconLength ? amplicon.substr(0, readLength)
+            : amplicon + bases(readLength - ampliconLength);
+        string second = readLength <= ampliconLength ? amplicon.substr(start2)
+            : bases(readLength - ampliconLength) + amplicon;
+        vector<qual_score> q1(readLength), q2(readLength);
+        vector<bool> firstWrong(readLength, false);
+        for (int i = 0; i < readLength; ++i) {
+            q1[i] = static_cast<qual_score>(30 + rng() % 9);
+            q2[i] = static_cast<qual_score>(30 + rng() % 9);
+            if (errors && chance(0.01)) { first[i] = first[i] == 'A' ? 'C' : 'A'; q1[i] = 8; firstWrong[i] = true; }
+        }
+        for (int i = 0; i < readLength; ++i) { // never both mates wrong at one position
+            const int pos = start2 + i;
+            if (errors && !(pos >= 0 && pos < readLength && firstWrong[pos]) && chance(0.01)) {
+                second[i] = second[i] == 'A' ? 'C' : 'A';
+                q2[i] = 8;
+            }
+        }
+        const int overlapStart = max(0, start2), overlapEnd = min(readLength, start2 + readLength);
+        const int overlap = overlapEnd - overlapStart;
+        int mismatches = 0;
+        for (int pos = overlapStart; pos < overlapEnd; ++pos) { mismatches += first[pos] != second[pos - start2]; }
+        // Up to 10% mismatches, none in overlaps below 20 bases.
+        const bool mergeable = overlap >= minOverlap &&
+            (overlap < 20 ? mismatches == 0 : mismatches <= overlap / 10);
+        // The consensus runs from R1's 5' end to R2's 5' end; the better base wins.
+        string expected;
+        vector<qual_score> expectedQualities;
+        for (int pos = 0; pos < start2 + readLength; ++pos) {
+            const bool in1 = pos < readLength, in2 = pos >= start2;
+            if (in1 && in2) {
+                const char base1 = first[pos], base2 = second[pos - start2];
+                expected += base1 == base2 || q1[pos] >= q2[pos - start2] ? base1 : base2;
+                expectedQualities.push_back(merger.getMergedQual(q1[pos], q2[pos - start2], base1 == base2));
+            } else {
+                expected += in1 ? first[pos] : second[pos - start2];
+                expectedQualities.push_back(in1 ? q1[pos] : q2[pos - start2]);
+            }
+        }
+        string reverseMate = second;
+        reverseTS(reverseMate);
+        auto mate1 = make_shared<DNA>(first, "oracle/1");
+        auto mate2 = make_shared<DNA>(reverseMate, "oracle/2");
+        mate1->setQual(q1);
+        mate2->setQual(vector<qual_score>(q2.rbegin(), q2.rend()));
+        check(mate1->seal() && mate2->seal(), "merge oracle DNA should seal successfully");
+        const auto merged = merger.findSeedForMerge(mate1, mate2) ? merger.merge(mate1, mate2) : nullptr;
+        if (!mergeable) {
+            if (merged) { ++spurious; } else { ++rejected; }
+            continue;
+        }
+        if (!merged) { ++missed; continue; }
+        ++accepted;
+        wrong += merged->getSequence() != expected || merged->getQual() != expectedQualities ||
+            merged->getMergeErrors() != mismatches;
+    }
+    check(accepted > 2500 && rejected > 300, "the merge oracle must exercise accepted and rejected overlaps");
+    check(wrong == 0, "accepted merges must equal the consensus derived from both mates");
+    check(missed == 0 && spurious == 0, "merging must follow the minimum-overlap and 10% mismatch rules");
+
+    int unrelatedMerged = 0;
+    for (int trial = 0; trial < 2000; ++trial) {
+        const int length = 20 + static_cast<int>(rng() % 280);
+        auto mate1 = make_shared<DNA>(bases(length), "unrelated/1");
+        auto mate2 = make_shared<DNA>(bases(length), "unrelated/2");
+        mate1->setQual(vector<qual_score>(length, 35));
+        mate2->setQual(vector<qual_score>(length, 35));
+        check(mate1->seal() && mate2->seal(), "unrelated-mate DNA should seal successfully");
+        unrelatedMerged += merger.findSeedForMerge(mate1, mate2);
+    }
+    check(unrelatedMerged == 0, "unrelated random mates must not merge");
 }
 
 qual_score legacyMergedQuality(qual_score q1, qual_score q2, bool same) {
@@ -2648,11 +2853,14 @@ int main(int argc, char** argv) {
             testConcurrentDereplicationCountsAndQualities();
             testDereplicationBatchOwnerReuse();
             testDerepSnapshotsRetainAllSubgroups();
+            testDerepRejectedReadNeverRepresents();
             testMergedDerepQualityEvidence();
             testDereplicationSnapshotDuringProduction();
             testDereplicationResumesAfterOutputFailure();
         } else if (argc == 2 && string(argv[1]) == "--merge") {
             testMergeIdentityCutoff();
+            testPercentIdentityMatchesNaiveCount();
+            testMergeRandomizedOracle();
             testMergedQualityLookupMatchesLegacyCalculation();
             testMergedQualityBoundsForUnusualInputs();
             testFailedSeedSearchClearsMergeMetadata();
@@ -2688,11 +2896,13 @@ int main(int argc, char** argv) {
         testMedianQualityDoesNotMutateRead();
         testQualityCachesFollowMutations();
         testQualityMathBoundsAndFractionalWindow();
+        testBinomialErrorModel();
         testDerepRepresentativeReplacementPreservesQualitySums();
         testDerepQualityEvidenceAcrossLengthChanges();
         testEnabledMergeStatistics();
 		testDerepSetBestAbsorbsQualityEvidence();
         testDerepSnapshotsRetainAllSubgroups();
+        testDerepRejectedReadNeverRepresents();
         testMergedDerepQualityEvidence();
 		testOutputFinalizationFailureSurfaces();
 		testRepresentativeScoringDirections();
@@ -2721,6 +2931,8 @@ int main(int argc, char** argv) {
         testDereplicationResumesAfterOutputFailure();
         testStatistics();
         testMergeIdentityCutoff();
+        testPercentIdentityMatchesNaiveCount();
+        testMergeRandomizedOracle();
         testMergedQualityLookupMatchesLegacyCalculation();
         testMergedQualityBoundsForUnusualInputs();
         testFailedSeedSearchClearsMergeMetadata();

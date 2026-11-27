@@ -13,7 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include <zlib.h>
+#include <zstd.h>
+
+#include "GzipTestUtil.h"
 
 // DNA_trans comes from DNAconsts.o (linked by the Makefile test rule).
 
@@ -67,28 +69,10 @@ std::vector<uint8_t> readBytes(const std::filesystem::path& path) {
     return result;
 }
 
+// Every gzip member of the file inflated by a plain ISA-L loop (GzipTestUtil.h), apart from
+// sdm's reader; throws on damage.
 std::string decompressGzip(const std::filesystem::path& path) {
-    gzFile input = gzopen(path.string().c_str(), "rb");
-    require(input != nullptr, "zlib could not open " + path.string());
-    std::string result;
-    std::array<char, 32768> buffer{};
-    for (;;) {
-        const int count = gzread(input, buffer.data(), buffer.size());
-        if (count > 0) {
-            result.append(buffer.data(), static_cast<size_t>(count));
-            continue;
-        }
-        if (count == 0) {
-            break;
-        }
-        int errorNumber = Z_OK;
-        const char* error = gzerror(input, &errorNumber);
-        gzclose(input);
-        throw std::runtime_error(
-            "zlib decompression failed: " + std::string(error ? error : "unknown"));
-    }
-    require(gzclose(input) == Z_OK, "zlib close failed for " + path.string());
-    return result;
+    return gzip_test::DecompressFile(path);
 }
 
 void writeOutput(
@@ -176,6 +160,65 @@ std::string makeFixture(size_t size) {
     return data;
 }
 
+// The zstd frames of a file, decompressed one by one: each must state its content size
+// (so that readers can decompress them on several threads).
+std::vector<std::string> zstdFrames(const std::filesystem::path& path) {
+    const std::vector<uint8_t> bytes = readBytes(path);
+    std::vector<std::string> frames;
+    size_t offset = 0;
+    while (offset < bytes.size()) {
+        const size_t size = ZSTD_findFrameCompressedSize(bytes.data() + offset, bytes.size() - offset);
+        require(!ZSTD_isError(size), "not a whole zstd frame in " + path.string());
+        const unsigned long long content = ZSTD_getFrameContentSize(bytes.data() + offset, size);
+        require(content != ZSTD_CONTENTSIZE_UNKNOWN && content != ZSTD_CONTENTSIZE_ERROR,
+            "a zstd frame without its content size");
+        std::string frame(static_cast<size_t>(content), '\0');
+        const size_t made = ZSTD_decompress(frame.data(), frame.size(), bytes.data() + offset, size);
+        require(!ZSTD_isError(made) && made == content, "a zstd frame did not decompress");
+        frames.push_back(std::move(frame));
+        offset += size;
+    }
+    return frames;
+}
+
+std::string joined(const std::vector<std::string>& parts) {
+    std::string all;
+    for (const std::string& part : parts) {
+        all += part;
+    }
+    return all;
+}
+
+// .zst and .zstd outputs: frames of up to 1 MiB of content each, the same bytes on one
+// thread or several, appends adding frames, and an empty output a single empty frame.
+void testZstdOutput(const std::filesystem::path& directory) {
+    require(isZstdFile("reads.fq.zst") && isZstdFile("reads.ZSTD") && !isZstdFile("reads.zst.tmp"),
+        ".zst/.zstd suffix matching");
+    const std::string fixture = makeFixture((5u << 20) / 2 + 12345); // 3 frames
+    const std::filesystem::path parallelPath = directory / "parallel.fq.zst";
+    const std::filesystem::path sequentialPath = directory / "sequential.fq.ZSTD";
+    writeOutput(parallelPath, fixture, std::ios::trunc, true);
+    writeOutput(sequentialPath, fixture, std::ios::trunc, false);
+    const std::vector<std::string> frames = zstdFrames(parallelPath);
+    require(frames.size() == 3 && frames[0].size() == (1u << 20) && joined(frames) == fixture,
+        "zstd output is not frames of 1 MiB of the content");
+    require(readBytes(parallelPath) == readBytes(sequentialPath),
+        "parallel and sequential zstd output differ");
+    require(!std::filesystem::exists(parallelPath.string() + ".gzi"), "a .gzi was written for zstd output");
+
+    const std::filesystem::path appendPath = directory / "append.zst";
+    writeOutput(appendPath, fixture.substr(0, 1000), std::ios::trunc, true);
+    writeOutput(appendPath, fixture.substr(1000), std::ios::app, true);
+    require(joined(zstdFrames(appendPath)) == fixture, "appended zstd output did not round-trip");
+
+    const std::filesystem::path emptyPath = directory / "empty.zst";
+    writeOutput(emptyPath, "", std::ios::trunc, true);
+    const std::vector<std::string> none = zstdFrames(emptyPath);
+    require(none.size() == 1 && none[0].empty(), "empty zstd output should be one empty frame");
+    writeOutput(emptyPath, "", std::ios::app, true);
+    require(zstdFrames(emptyPath).size() == 1, "an empty append added a frame to a zstd file");
+}
+
 void expectFinalizeFailure(const std::filesystem::path& path) {
     bool failed = false;
     try {
@@ -236,12 +279,35 @@ int main() {
             "sequential BGZF output did not round-trip");
         validateBgzfAndGzi(sequentialPath, fixture.size());
 
+        // flush() (also std::endl) ends the current block early; repeated flushes
+        // must not add empty data blocks.
+        for (const bool parallel : {true, false}) {
+            const std::filesystem::path flushedPath = directory / (parallel ? "flushed.gz" : "flushed_sequential.gz");
+            auto output = openOutputFile(flushedPath.string(), std::ios::out | std::ios::trunc, 4096, parallel);
+            for (size_t offset = 0; offset < fixture.size(); offset += 50000) {
+                const std::string part = fixture.substr(offset, 50000);
+                output->write(part.data(), static_cast<std::streamsize>(part.size()));
+                output->flush();
+                output->flush();
+            }
+            finalizeOutputFile(output, flushedPath.string());
+            output.reset();
+            require(decompressGzip(flushedPath) == fixture, "flushed BGZF output did not round-trip");
+            validateBgzfAndGzi(flushedPath, fixture.size());
+        }
+
         const std::filesystem::path emptyPath = directory / "empty.gz";
         writeOutput(emptyPath, "", std::ios::trunc, true);
         require(readBytes(emptyPath).size() == kBgzfEof.size(),
             "empty BGZF output should contain only the canonical EOF marker");
         require(decompressGzip(emptyPath).empty(), "empty BGZF output was not readable");
         validateBgzfAndGzi(emptyPath, 0);
+
+        // ISA-L's level 1 through bgzf::Deflater: a block's bytes do not depend on the thread
+        // that compresses it, so the file is the same on one thread or several.
+        require(readBytes(parallelPath) == readBytes(sequentialPath),
+            "parallel and sequential BGZF output differ");
+        testZstdOutput(directory);
 
 #if defined(__linux__)
         expectFinalizeFailure("/dev/full");

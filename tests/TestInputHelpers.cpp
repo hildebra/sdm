@@ -2,7 +2,12 @@
 #include <stdexcept>
 #include <fstream>
 #include <cstdio>
+#include <limits>
+#include <sstream>
+#include <utility>
+#include <vector>
 
+#include "Common.h"
 #include "InputStream.h"
 
 using namespace std;
@@ -83,9 +88,74 @@ int test_header_stem_bad() {
     return 1;
 }
 
+int test_remove_paired_info_suffixes() {
+    int failures = 0;
+    const vector<pair<string, string>> cases = {
+        {"read/1", "read"}, {"read/2", "read"}, {"read.1", "read"}, {"read.2", "read"},
+        {"read#1:0", "read"}, {"read#2:0", "read"}, {"read 1:N:0:ACGT", "read"},
+        {"read/3", "read/3"}, {"read/12", "read/12"}, {"a/1/2", "a/1"}, {"", ""},
+    };
+    for (const auto& [input, expected] : cases) {
+        string s = input;
+        remove_paired_info(s);
+        if (s != expected) {
+            cerr << "test_remove_paired_info_suffixes: '" << input << "' gave '" << s << "', expected '" << expected << "'\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+int test_common_string_helpers() {
+    int failures = 0;
+    auto check = [&](bool ok, const char* message) {
+        if (!ok) { cerr << "test_common_string_helpers: " << message << "\n"; ++failures; }
+    };
+    check(intwithcommas(0) == "0" && intwithcommas(999) == "999" && intwithcommas(1234567) == "1,234,567",
+        "thousands separators");
+    check(intwithcommas(-100) == "-100" && intwithcommas(-1000) == "-1,000" && intwithcommas(-123456) == "-123,456",
+        "no separator directly after a minus sign");
+    check(intwithcommas(std::numeric_limits<int64_t>::min()) == "-9,223,372,036,854,775,808" &&
+        intwithcommas(std::numeric_limits<uint64_t>::max()) == "18,446,744,073,709,551,615", "64-bit extremes");
+    check(splitByCommas("a,b,c") == vector<string>({"a", "b", "c"}) && splitByCommas("single") == vector<string>({"single"}),
+        "comma lists");
+    check(splitByCommas("a,,b") == vector<string>({"a", "", "b"}) && splitByCommas("a,") == vector<string>({"a", ""}),
+        "empty fields are kept");
+    check(splitByCommas("r1.fq,r2.fq;s1.fq", ';') == vector<string>({"r1.fq,r2.fq", "s1.fq"}), "custom separator");
+    string padded = " \t value \r\n", blank = " \t\n", right = "  keep left \r\n";
+    trim(padded);
+    trim(blank);
+    rtrim(right);
+    check(padded == "value" && blank.empty() && right == "  keep left", "trim and rtrim");
+    check(isGZfile("x.fq.gz") && isGZfile("X.FQ.GZ") && isGZfile(" 'x.gzip' ") && !isGZfile("x.fq") && !isGZfile("gz"),
+        "gzip suffixes, case, quotes and whitespace");
+    check(len_common_prefix_base("ACGT", "ACGA") == 3 && len_common_prefix_base("AC", "ACGT") == 2 &&
+        len_common_prefix_base("", "A") == 0, "common prefix length");
+    const char* digits = "  42abc";
+    check(parseInt(&digits) == 42 && *digits == 'a', "parseInt skips spaces and stops after the digits");
+    check(reverseTS2("AACGTN") == "NACGTT", "reverse complement");
+    return failures;
+}
+
+int test_safe_getline_line_endings() {
+    // Map and option readers loop until eof(), which only a read without characters sets.
+    istringstream in(string("a\r\nb\rc\n\nd"));
+    vector<string> lines;
+    for (string line; !safeGetline(in, line).eof();) { lines.push_back(line); }
+    if (lines != vector<string>({"a", "b", "c", "", "d"})) {
+        cerr << "test_safe_getline_line_endings: LF, CRLF, CR and a final unterminated line\n";
+        return 1;
+    }
+    return 0;
+}
+
 int main() {
+    ini_DNAconstants();
     int failures = 0;
     failures += test_remove_paired_info_short();
+    failures += test_remove_paired_info_suffixes();
+    failures += test_common_string_helpers();
+    failures += test_safe_getline_line_endings();
     failures += test_header_stem_bad();
     failures += test_ifbufstream_crlf_split_boundary();
     failures += test_ifbufstream_getlines_stops_on_header_after_crlf();

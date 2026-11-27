@@ -43,8 +43,9 @@ Also on 2026-09-25, for findings 4 to 8:
 - Finding 7: with `-derepCoarseClusters 1` the streaming index assigns a read to the nearest
   anchor within budget (ties to the earliest anchor) instead of the first one found; exact-parent
   output keeps first fit, where the anchor is only a compression reference.
-- Finding 8: `ReadMerger` requires 16 bases of overlap again (`MergeMinOverlap` in the options
-  file) and an exact match below 20 bases.
+- Finding 8: `ReadMerger` requires an exact match below 20 bases of overlap. The minimum overlap
+  was 16 bases in 3.61-3.66 and is 12 again since 3.67 (`MergeMinOverlap` in the options file,
+  `-minReadMergeBP` on the command line); the exact-match rule covers the weak 12-19 bp case.
 
 Finding 6 (merged and R1 keys in one dereplication) and the items under 9 remain open.
 
@@ -69,8 +70,9 @@ passing read set, per-sample counts and total abundance unchanged.
   prefix failures created with sample `-1` add no phantom counts; `.map` totals, `size=`
   headers and per-sample columns come from the same store.
 - `-min_derep_copies` rules are evaluated correctly, including mixed rules such as `20,3:3`:
-  `getDerepMapSort` returns every sample count (only the top ones sorted), so the bare total
-  uses the full sum and `X:Y` uses the Y-th largest sample (`containers.cpp:2108-2135`).
+  `getDerepMapSort` returns every sample count, so the bare total uses the full sum; `X:Y`
+  needs that sum to reach X with at least Y samples present (3.67 restored this pre-3.55
+  meaning; 3.55-3.66 required X copies in each of Y samples).
 - Multi-threaded admission is deterministic (ordered blocks), and the prefix pass assigns an
   ambiguous shorter key to the lexicographically first maximal key, independent of scheduling
   (`containers.cpp:1325-1364`).
@@ -180,6 +182,11 @@ search cap reaches into the overlap and the consensus took R2's base, the two ke
 the fragment's counts split across two dereplicates; prefix mode only rejoins them when one key
 is a prefix of the other. With a cap inside the non-overlap region there is no effect. Worth a
 sentence in `docs/workflows.md` next to `noSearchWithMerge`.
+
+Resolved in 3.65 (LotuS3 issue #32): the split also wrote the same R1 twice to `derep.fas`, which
+SWARM rejects, and without a cap every distinct R2 tail split an R1 (real MiSeq data: 2,891
+records, 1,195 distinct). Keys are now R1 unless merged dereplicates are written
+(`-merge_pairs_derep`); merges still rank subgroups and representatives.
 
 ### 7. Coarse anchors are first-fit by arrival (design note)
 

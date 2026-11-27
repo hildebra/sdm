@@ -40,7 +40,7 @@ Enable merging for the output you need:
 | --- | --- |
 | `-merge_pairs_filter 1` | Ordinary filtered paired reads. |
 | `-merge_pairs_demulti 1` | Per-sample demultiplexed output. |
-| `-merge_pairs_derep 1` | Dereplication. |
+| `-merge_pairs_derep 1` | Dereplication: merged dereplicates, keyed on the consensus, go to a separate `.merg` output. |
 | `-merge_pairs_seed 1` | Seed extension. |
 
 For example, merge paired reads while demultiplexing:
@@ -50,7 +50,7 @@ mkdir -p demultiplexed
 sdm -i_fastq R1.fastq,R2.fastq -paired 2 -map mapping.txt -options sdm_options.txt -o_demultiplex demultiplexed -merge_pairs_demulti 1
 ```
 
-Merging uses overlap evidence after primer and barcode removal; the overlap must span at least `MergeMinOverlap` bases (default 16, exact match below 20 bases). If you choose to retain those sequences, they remain in the merged amplicon. The consensus is checked against the configured quality and sequence filters, including minimum length after quality trimming. Rejected merges can fall back to eligible mate output; exhausted merged-output base budgets do not trigger that fallback.
+Merging uses overlap evidence after primer and barcode removal; the overlap must span at least `MergeMinOverlap` bases (default 12, exact match below 20 bases; `-minReadMergeBP <n>` sets it from the command line). If you choose to retain those sequences, they remain in the merged amplicon. The consensus is checked against the configured quality and sequence filters, including minimum length after quality trimming. Rejected merges can fall back to eligible mate output; exhausted merged-output base budgets do not trigger that fallback.
 
 `TruncateSequenceLength` does not cap merged output. High-quality (HQ) mate files retain their full length so that later merging still has the required overlap. See [length settings](options.md#trimming-and-read-formatting).
 
@@ -72,7 +72,9 @@ sdm -i_fastq reads.fastq -options sdm_options.txt -o_dereplicate dereplicated.fn
 | `-derepPerSR <0 or 1>` | Enable dereplication by sequencing run, using the map's `SequencingRun` column. |
 | `-derep_reserve <n>` | Reserve capacity for sequence groups. |
 
-A bare number such as `8` retains sequences with at least 8 copies in total across all samples. A per-sample rule `X:Y` requires at least X copies in each of at least Y samples: `10:1,3:3` retains sequences with at least 10 copies in one sample **or** at least three copies in each of three samples. Separate rules with `,` (or `;`); a sequence passes if any rule holds. The mapping file also accepts a sample-specific `derepMin` value.
+A bare number such as `8` retains sequences with at least 8 copies in total across all samples. A rule `X:Y` requires at least X copies in total, found in at least Y samples: `10:1,3:3` retains sequences with at least 10 copies **or** at least three copies spread over at least three samples (1+1+1 passes). sdm 3.55-3.66 read `X:Y` as X copies in each of Y samples; 3.67 restores the meaning of 3.54 and earlier, which LotuS' default `8:1,4:2,3:3` relies on. Separate rules with `,` (or `;`); a sequence passes if any rule holds. The mapping file also accepts a sample-specific `derepMin` value.
+
+Each dereplicate is keyed on the sequence it is written as, so no output file repeats a sequence. With paired input that is R1 (up to the search length); pairs are still merged to pick the representative pair. Only `-merge_pairs_derep 1` keys merged pairs on their consensus, which is then written to the `.merg` output. `-noSearchWithMerge` keeps R1 keys in that case too.
 
 The default search length depends on filtering settings; see [dereplication options](options.md#dereplication). For quality averaging and snapshots, see [output behavior](output.md#dereplication-output-behavior).
 

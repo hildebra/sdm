@@ -1,5 +1,7 @@
 // Focused search audit: independent edit-distance oracle plus legacy boundaries.
 #include "Filters.h"
+#include <cstdio>
+#include <fstream>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -8,8 +10,8 @@ namespace {
 void require(bool ok, const char* message) {
     if (!ok) { throw std::runtime_error(message); }
 }
-shared_ptr<DNA> read(const string& sequence) {
-    auto d = make_shared<DNA>(sequence, "search_test");
+shared_ptr<DNA> read(const string& sequence, const string& id = "search_test") {
+    auto d = make_shared<DNA>(sequence, id);
     d->setQual(vector<qual_score>(sequence.size(), 30));
     require(d->seal(), "fixture must seal");
     return d;
@@ -132,6 +134,97 @@ void legacyBarcodes() {
     require(filters.detectCutBC(read("ATCGTT"), false) == 0,
         "short mate 2 barcode must not be checked against mate 1's minimum length");
 }
+// The barcode orientation is decided after DNA_MAX_IN_MEM scans. A library with only
+// reverse-complemented barcodes flips the tables; a forward library stays forward; a
+// library without an 8:1 majority is mixed and keeps searching both orientations.
+// Per-thread copies sharing the run state, also copies made later, follow the decision.
+void barcodeOrientation() {
+    const vector<string> barcodes = {"ACGTCAGT", "TGCATCGA"};
+    enum Library { Reversed, Forward, Mixed };
+    for (const Library library : {Reversed, Forward, Mixed}) {
+        OptContainer opts;
+        opts["-sample_sep"] = "__";
+        SearchFilters filters(&opts);
+        filters.allResize(2);
+        filters.Barcode = barcodes;
+        filters.SampleID = {"sampleA", "sampleB"};
+        filters.BarcodePreStats();
+        filters.setTagErrs(0);
+        Filters worker(&filters, filters.currentBCnumber(), true);
+        auto tagged = [&](int sample, bool reverse) {
+            string barcode = barcodes[sample];
+            if (reverse) { reverseTS(barcode); }
+            return read(barcode + string(60, sample ? 'C' : 'A'));
+        };
+        string observed;
+        int errors = 0, correct = 0;
+        const int scans = DNA_MAX_IN_MEM + 3000;
+        for (int i = 0; i < scans; ++i) {
+            Filters& copy = i % 3 ? static_cast<Filters&>(filters) : worker;
+            const bool reverse = library == Reversed || (library == Mixed && i % 3 != 2); // mixed: 2 of 3 reversed
+            correct += copy.findTag(tagged(i % 2, reverse), observed, errors, true, 0, false, false) == i % 2;
+        }
+        Filters late(&filters, filters.currentBCnumber(), true);
+        for (Filters* copy : {static_cast<Filters*>(&filters), &worker, &late}) {
+            require(copy->barcodesReversed(true) == (library == Reversed) && copy->barcodesMixed(true) == (library == Mixed),
+                "barcode orientation decision is shared by all copies");
+        }
+        require(correct == scans && late.findTag(tagged(1, library != Forward), observed, errors, true, 0, false, false) == 1,
+            "every read is assigned before and after the orientation decision");
+        if (library == Mixed) {
+            require(late.findTag(tagged(0, false), observed, errors, true, 0, false, false) == 0,
+                "a mixed library keeps assigning forward barcodes too");
+        }
+    }
+}
+// Before the orientation is decided (and in mixed libraries), a read can carry one
+// sample's barcode and, read reverse-complemented, another's: here sample B's barcode
+// is the reverse complement of sample A's. The orientation followed by its sample's
+// primer wins; without primer evidence the forward barcode wins.
+void barcodeOrientationByPrimer() {
+    OptContainer opts;
+    opts["-sample_sep"] = "__";
+    SearchFilters filters(&opts);
+    filters.allResize(2);
+    filters.Barcode = {"ACGTCAGT", "ACTGACGT"};
+    filters.SampleID = {"sampleA", "sampleB"};
+    filters.PrimerL = {"GGATCCTTAG", "CCTAGGAATC"};
+    filters.PrimerIdx = {0, 1};
+    filters.BarcodePreStats();
+    filters.setTagErrs(0);
+    string observed;
+    int errors = 0;
+    const string body(60, 'T');
+    require(filters.findTag(read("ACGTCAGT" + filters.PrimerL[0] + body), observed, errors, true, 0, false, false) == 0,
+        "the forward barcode followed by its primer is kept");
+    require(filters.findTag(read("ACGTCAGT" + filters.PrimerL[1] + body), observed, errors, true, 0, false, false) == 1,
+        "the reverse-complemented barcode followed by its sample's primer wins");
+    require(filters.findTag(read("ACGTCAGT" + body), observed, errors, true, 0, false, false) == 0,
+        "without primer evidence the forward barcode wins");
+}
+// SampleIDinHead maps: the longest matching tag wins ("S1" must not claim "S10"
+// reads), unmatched headers stay unassigned, and the sample replaces the tag.
+void headerSampleIds() {
+    const string mapPath = "tests/search_header_ids.map";
+    std::ofstream(mapPath) << "#SampleID\tSampleIDinHead\nsampleS1\tS1\nsampleS10\tS10\n";
+    OptContainer opts;
+    opts["-sample_sep"] = "___"; opts["-o_qual_offset"] = "33"; opts["-map"] = mapPath; opts["-paired"] = "1";
+    Filters filters(&opts);
+    const bool parsed = filters.readMap();
+    std::remove(mapPath.c_str());
+    require(parsed && filters.SampleID.size() == 2, "SampleIDinHead map parses");
+    for (const auto& [header, sample] : vector<pair<string, int>>{
+            {"inst:run S10_lane x", 1}, {"inst:run S1_lane x", 0}, {"inst:run S2_lane x", -1}}) {
+        auto detected = read("ACGTACGTACGTACGTACGT", header), found = read("ACGTACGTACGTACGTACGT", header);
+        string observed;
+        int errors = 0;
+        require(filters.detectCutBC(detected, true) == sample &&
+            filters.findTag(found, observed, errors, true, 0, false, false) == sample,
+            "header tags assign samples, longest tag first");
+        require(sample < 0 || (detected->getNewIDshort() == filters.SampleID[sample] + "___inst:run" &&
+            found->getNewIDshort() == detected->getNewIDshort()), "the sample ID replaces the header tag");
+    }
+}
 }
 int main() {
     ini_DNAconstants();
@@ -139,6 +232,9 @@ int main() {
         editOracle();
         primerBounds();
         legacyBarcodes();
+        barcodeOrientation();
+        barcodeOrientationByPrimer();
+        headerSampleIds();
     } catch (const std::exception& e) {
         cerr << "Search regression failed: " << e.what() << '\n';
         return 1;

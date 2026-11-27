@@ -94,7 +94,7 @@ Merged reads retain the configured minimum and are not capped by `TruncateSequen
 | `CheckForReversedSeqs` | `F` | Set to `T` to check for reversed sequences. |
 | `illuminaFwd`, `illuminaRev` | Unset | Forward and reverse paired-end adapter sequences. |
 | `illuminaSngUni`, `illuminaSngIdx` | Unset | Universal and indexed single-end adapter sequences. |
-| `MergeMinOverlap` | `16` | Minimum overlap in bases for merging mates (at least 8). Overlaps shorter than 20 bases must match exactly; longer overlaps tolerate 10% mismatches. |
+| `MergeMinOverlap` | `12` | Minimum overlap in bases for merging mates (at least 8); the command-line flag `-minReadMergeBP` overrides it. Overlaps shorter than 20 bases must match exactly; longer overlaps tolerate 10% mismatches. |
 
 Use `T` or `F` for the paired-read checks. Input identifiers are always checked for synchronization, independently of these settings.
 
@@ -197,7 +197,7 @@ minAvgQuality	25
 sdm -i_fastq reads.fastq -o_fastq primary.fastq -o_fastq2 additional.fastq -options sdm_options.txt
 ```
 
-The `*` prefix is supported for `minSeqLength`, `minAvgQuality`, `maxAmbiguousNT`, `QualWindowThreshhold`, `TrimWindowThreshhold`, `maxPrimerErrs`, `maxAccumulatedError`, `RejectSeqWithoutRevPrim`, and `RejectSeqWithoutFwdPrim`. `keepPrimerSeq` applies to both tiers; `*keepPrimerSeq` is ignored with a warning. Put the primary setting before its alternate and specify the alternate thresholds you need explicitly.
+The `*` prefix is supported for `minSeqLength`, `minAvgQuality`, `maxAmbiguousNT`, `QualWindowThreshhold`, `TrimWindowThreshhold`, `maxPrimerErrs`, `maxAccumulatedError`, `RejectSeqWithoutRevPrim`, and `RejectSeqWithoutFwdPrim`. `keepPrimerSeq` applies to both tiers; `*keepPrimerSeq` is ignored with a warning. Put the primary setting before its alternate and specify the alternate thresholds you need explicitly. Without `*RejectSeqWithoutRevPrim` the second tier takes the primary value; without `*RejectSeqWithoutFwdPrim` it does not require the forward primer, so with `RejectSeqWithoutFwdPrim T` a read missing it becomes mid-quality rather than failing (as up to 3.54 and since 3.67).
 
 For paired output, mates with different passing tiers are written together to the less stringent tier when that output is available.
 

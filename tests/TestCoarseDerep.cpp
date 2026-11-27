@@ -131,6 +131,7 @@ void testCompactStorage(const std::string& base) {
                 "Compact seed comparison history");
             expected->Count2Head(true); actual->Count2Head(true);
             check(expected->getId() == actual->getId(), "Compact selected representative ID");
+            check(expected->isGreenQual() && actual->isGreenQual(), "A rejected R1 never represents a passing key");
             for (const auto& pair : {std::make_pair(std::shared_ptr<DerepRead>(expected), std::shared_ptr<DerepRead>(actual)),
                     std::make_pair(expected->getPair(), actual->getPair()),
                     std::make_pair(expected->getMerge(), actual->getMerge())}) {
@@ -388,6 +389,33 @@ void testDiffs() {
     }
     diffDNA exact(anchor); for (size_t i = 0; i < 10000; ++i) { exact.add(anchor); }
     check(exact.payloadBytes() == 0 && exact.readCount() == 10000, "Identical reads require only a counter");
+}
+// The lossless codec behind compact seeds and stored variants, on random edits:
+// substitutions (also non-ACGT bytes), suffixes, truncations, empty and arbitrary
+// sequences. Strict prefixes of a patch are rejected; a damaged byte decodes or throws.
+void testDifferenceCodec() {
+    std::mt19937_64 rng(2026100904);
+    for (int trial = 0; trial < 20000; ++trial) {
+        const auto reference = randomSequence(rng, rng() % 300);
+        std::string sequence = reference;
+        switch (trial % 6) {
+        case 1: sequence.resize(sequence.empty() ? 0 : rng() % sequence.size()); break;
+        case 2: for (size_t n = rng() % 40; n > 0; --n) { sequence += "ACGTN"[rng() % 5]; } break;
+        case 3: sequence.clear(); break;
+        case 4: for (size_t n = rng() % 10; n > 0 && !sequence.empty(); --n) { sequence[rng() % sequence.size()] = "ACGTN\x01\xff"[rng() % 7]; } break;
+        case 5: for (char& base : sequence) { base = static_cast<char>(rng()); } break;
+        default: break;
+        }
+        const auto patch = diffDNA::encodeDifference(reference, sequence);
+        check(patch.empty() == (sequence == reference), "Only the reference itself encodes as an empty patch");
+        check(diffDNA::decodeDifference(reference, patch) == sequence, "Difference patches round trip");
+        if (patch.empty()) { continue; }
+        for (size_t cut : {size_t(1), patch.size() - 1, 1 + rng() % patch.size(), 1 + rng() % patch.size()}) {
+            if (cut < patch.size()) { throws([&] { diffDNA::decodeDifference(reference, patch.substr(0, cut)); }); }
+        }
+        auto damaged = patch; damaged[rng() % damaged.size()] = static_cast<char>(rng());
+        try { (void)diffDNA::decodeDifference(reference, damaged); } catch (const std::runtime_error&) {}
+    }
 }
 void testUnifiedCounts() {
     diffDNA counts;
@@ -1519,15 +1547,20 @@ void testParallelGlobalDerep(const std::string& base) {
         }
     }
     std::shuffle(pairs.begin(), pairs.end(), rng);
-    auto run = [&](int threads, const std::string& stem) {
+    auto run = [&](int threads, const std::string& stem, bool numbered = true) {
         auto opts = options(stem);
         opts["-derepStoreQuals"] = "1"; opts["-derepIdentity"] = "97"; opts["-derepGlobal"] = "1";
         opts["-min_derep_copies"] = "2"; opts["-threads"] = std::to_string(threads);
         Filters filters(&opts); filters.setPaired() = 2; filters.SampleID = {"A", "B"};
         filters.collectStatistics[0]->BarcodeDetected.assign(2, -1); filters.collectStatistics[0]->BarcodeDetectedFail.assign(2, 0);
         Dereplicate derep(&opts, &filters); derep.BCnamesAdding(&filters);
+        if (!numbered) { // reads added outside numbered blocks take the unordered batch path
+            for (const auto& pair : pairs) {
+                derep.addDNA(readDNA(pair.first, pair.q1, pair.sample), readDNA(pair.second, pair.q2, pair.sample, pair.pass));
+            }
+        }
         constexpr size_t kBlock = 37;
-        const size_t blocks = (pairs.size() + kBlock - 1) / kBlock;
+        const size_t blocks = numbered ? (pairs.size() + kBlock - 1) / kBlock : 0;
         std::vector<uint64_t> numbers(blocks);
         for (auto& number : numbers) { number = derep.reserveBlock(); } // the reader numbers blocks in input order
         std::vector<size_t> claims(blocks);
@@ -1560,6 +1593,7 @@ void testParallelGlobalDerep(const std::string& base) {
     for (int threads : {2, 4, 8}) {
         check(run(threads, base + "_t" + std::to_string(threads)) == serial, "Global-index output is independent of the worker count");
     }
+    check(run(4, base + "_unordered", false) == serial, "One producer's unordered global-index batches match the serial output");
 }
 // More output groups than the parallel output sort's threshold (2 x 16384; about
 // five sorted runs here, so the pairwise merge carries an odd run), with many equal
@@ -1604,7 +1638,7 @@ int main() {
         testExactOutput(); testCompactStorage((directory / "compact-storage").string()); testOrdinaryStorageUpdates((directory / "ordinary-storage").string()); testStorageOrderEffects(); testMixedPairAdmission(); testExactReuse(); testRetainedQualities(); testQualityOutput((directory / "quality").string());
         testCoarsePartitions((directory / "partitions").string());
         testPairedVariants(); testPairedCandidateOracle(); testPairedOutput((directory / "pairs").string());
-        testSeedsAndThresholds(); testDiffs(); testUnifiedCounts(); testUnifiedVariantCounts(); testIndexAgainstExhaustive(); testAmpliconSeedPruning(); testRepresentativeAndFixedAnchor(); testRefinement();
+        testSeedsAndThresholds(); testDiffs(); testDifferenceCodec(); testUnifiedCounts(); testUnifiedVariantCounts(); testIndexAgainstExhaustive(); testAmpliconSeedPruning(); testRepresentativeAndFixedAnchor(); testRefinement();
         testSnapshotCommits();
         testParallelVariantSnapshot(); testParallelGlobalDerep((directory / "parallel-global").string());
         testParallelOutputSort((directory / "parallel-sort").string());

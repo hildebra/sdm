@@ -48,8 +48,10 @@ Scope limits:
 - **Mitigation 5:** the per-thread `ReportStats`/`PrimerVariantTracker` mutexes were
   left alone. They are uncontended.
 - **Mitigation 6:** `-derepPerSR` still pauses producers once per SequencingRun.
-- **Batching exceptions:** with `-maxReadsPerOFile` or `-maxRdsOut`, output uses the
-  per-record path, so file splitting and read limits stay exact.
+- **Batching exceptions:** with `-maxReadsPerOFile` or `-maxRdsOut`, output used the
+  per-record path, so file splitting and read limits stay exact. Since 2026-10-17 these
+  records are staged too and counted at ordered publication (see
+  [input-ordered output](#fix-2026-10-16-input-ordered-output), step 7).
 - **Output retention:** it is off when read subselection, `-maxRdsOut` or
   optimal-cluster output is active.
 - **Variant-export modes:** coarse modes that export differences or qualities first
@@ -366,6 +368,66 @@ Three candidate overheads were tested and rejected (5 alternating repeats each,
 - **Residual:** about 0.2 s of malloc lock waits per run. Update vectors are
   allocated by the committer and freed by the reads' owners.
 
+## Fix 2026-10-16: input-ordered output
+
+Before, each worker published its block's output as soon as it finished the block, so
+with more than one thread the record order of the filtered outputs (`-o_fastq`,
+`-o_fna`, their `.singl`, second-tier and merged files, per-sample files of
+`-o_demultiplex`, `-o_fastq_noBC`) followed completion order and changed from run to
+run, and so did the BGZF bytes of `.gz` outputs. Mid-quality sets the dereplicator
+withheld and did not count were written whenever it applied them. On one thread,
+those sets came out wherever the dereplicator's batch of 256 entries filled up.
+
+Now every output file is byte-identical for any `-threads` (1, 2, 4, 6 and repeats;
+`tests/test_thread_order.pl`, and apong):
+
+1. **Numbering.** The reader numbers each read block in input order
+   (`OutputStreamer::reserveOutputBlock`), on one thread too.
+2. **Hand-over.** The worker hands the block's staged output to the output
+   (`finishOutputBlock`) and goes on with buffers of its own published earlier.
+   No block is published in parts (no mid-block flush at 4 MB).
+3. **Publication.** Whichever thread completes the next block to publish writes every
+   ready block in order: the block's records, then the withheld mid-quality sets of the
+   block in record order. Dereplication entries now carry their output block and
+   position; the dereplicator reports each block once it has applied it
+   (`setBlockAppliedListener`), and a block waits for that.
+4. **One thread as several.** Ordered admission is used on one thread as well, so
+   dereplication applies (and publishes) per block there too.
+5. **`-DemultiBPperSR`.** With ordering, which demultiplexed reads fit under the cap is
+   decided at publication, in input order, not when a worker stages them.
+6. **Bounded.** A worker whose block is as many blocks ahead of the next one to publish
+   as the window waits; the window is the number of threads, at most the CPUs the
+   process may run on (affinity). An error in any block stops publication and wakes
+   the waiting workers.
+7. **Split files and read limits.** With `-maxReadsPerOutput` or `-XfirstReadsWritten`
+   (2026-10-17), workers format each main-output record into one text buffer per block
+   and keep what selects its streams (`StagedRecord`). At publication each record is
+   counted, checked against the limit and assigned its streams in input order
+   (`replayStagedRecords`); the text is collected per stream and written once per block,
+   and before the output switches to the next file at the record where the count is
+   reached. The split files of a run, read one after another, hold exactly the output of
+   the same run without splitting, and a limited run writes a prefix of each output.
+
+Measured on apong (6 vCPUs, medians of 5, against the previous build): `-threads 6`
++2% time and +13 MB peak (+15 MB on twice the input); `-threads 1` and the LotuS3-like
+dereplication run unchanged. With more threads than CPUs (16 on 6) +5–12% time and
++17 MB. Two earlier designs grew with the input (glibc kept more freed memory): fresh
+buffers per block or buffers recycled across workers, and a window of one block per
+thread above the CPU count (+87 MB on 4x apong at 16 threads). Tools and results:
+`.claude/archive/gz-port-2026-10/` (`order_apong.sh`, `order_bench.sh`).
+
+Split and limited runs on apong (`-maxReadsPerOutput 100000`, `-XfirstReadsWritten
+150000`, `.gz` output, medians of 5, against the per-record build): `-threads 6` 0.68 ->
+0.59 s (2x input 1.26 -> 1.11 s), limited 0.63 -> 0.61 s; `-threads 1` unchanged; 16
+threads on 6 CPUs +8–15% (1x/2x/4x). Peak memory +30 MB at 6 threads on 1x and 2x
+input, +38/+28/+9 MB at 16 threads on 1x/2x/4x: it does not grow with the input. The
+first version wrote record by record at publication and was 25% slower at 16 threads.
+Tool: `.claude/archive/gz-port-2026-10/tools/rot_bench.sh`.
+
+Splitting output files with `-o_fastq_noBC` crashed (segfault, 3.65 and before): the
+switch to the next file closed the no-barcode files and never reopened them. They now
+stay open for the run.
+
 ## Open items
 
 - **Probes wait for commits (global modes).** Probes pause during each exclusive
@@ -378,14 +440,8 @@ Three candidate overheads were tested and rejected (5 alternating repeats each,
   - The clusters are sorted by abundance serially before output.
   - The single global index is freed on one thread (`CoarseDereplication::clear`,
     about 0.3 s on apong).
-- **Main output order.** Still not input-ordered at more than one thread. The block
-  numbers used for dereplication could also order the output batches, at the cost of
-  holding back finished blocks.
-- **Output caps are timing-dependent.** When a sample reaches its `-DemultiBPperSR`
-  cap, which reads make it in depends on thread timing. In `apong_fq`, SMPL92 hits
-  the cap: every run writes 134,284 records, but 236–320 of them differ from the
-  single-threaded run. The old binary at 8 threads differs in 709. Input-ordered
-  output batches would make this deterministic too.
+- **Main output order** and **output caps:** fixed on 2026-10-16, see
+  [input-ordered output](#fix-2026-10-16-input-ordered-output).
 - **Extra threads and buffers:**
   - Threads: one async writer, one read-ahead thread per plain-gzip input stream, and
     a gzip pool as large as the worker pool (idle unless BGZF is written).
