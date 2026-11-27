@@ -227,7 +227,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //      -minReadMergeBP <n> sets it and overrides MergeMinOverlap in the options file.
 //      Second tier without *RejectSeqWithoutFwdPrim again keeps reads lacking the forward primer as
 //      mid-quality (3.61-3.66 inherited RejectSeqWithoutFwdPrim T and failed them).
-static const char* sdm_version = "3.67";
+//3.68: 27.11.26: -min_derep_copies auto: the rule from the run itself, once all reads are dereplicated:
+//      X = 6 sqrt(reads a sample / 10,000) 0.01 / tail, rounded, 2 to 32, as X:1,ceil(X/2):2,ceil(3X/8):3 (tail: reads
+//      of the 101st to 1000th most abundant parents, uniques no substitution from a more abundant one, per read of the
+//      top 100; at least 0.005). Diverse runs get 2:1, simple deep ones (mocks) up to 32:1,16:2,12:3. Fitted in
+//      LotuS3's seeding study for 97% OTUs; sdm's log and stderr name the rule and its numbers.
+static const char* sdm_version = "3.68";
 static const char* sdm_status = "beta";
 
 

@@ -627,6 +627,31 @@ private:
 	vector<DerepCopyRule> minCopyRules;
 	int64_t minCopiesFastFailThreshold;
 	string minCopiesStr;
+	// -min_derep_copies auto (3.68): the rule set from the run itself, once all reads are dereplicated
+	// (setAutoCopyRules, from measureDerepRun's numbers); minCopiesStr then names the rule and why.
+	bool autoCopyRules_ = false;
+public:
+	struct DerepRunStats {
+		uint64_t reads = 0;          // reads of all uniques
+		uint64_t uniques = 0;
+		size_t samples = 0;          // samples with reads
+		double meanDepth = 0;        // reads per sample
+		double singletonShare = 0;   // share of reads in uniques of one read
+		double errorPerRead = 0;     // reads one substitution from the top parents (under 1/20 of theirs), per parent read
+		size_t parents = 0;          // the top parents (at most topParents)
+		size_t wideParents = 0;      // all parents found (at most wideParents)
+		double tail = 0;             // reads of parents topParents+1 to wideParents, per read of the top parents
+	};
+	// The run's numbers an auto rule is made of: keys and counts of the output groups (sorted by count, the largest
+	// first) and the run's samples. Parents: uniques no substitution from a more abundant one.
+	static DerepRunStats measureDerepRun(const std::vector<std::pair<std::string_view, uint64_t>>& keys,
+		size_t samples, size_t topParents = 100, double skew = 20.0, size_t wideParents = 1000);
+	// The rule an auto run takes from its numbers: X = 6 sqrt(depth / 10,000) 0.01 / tail (tail at least 0.005),
+	// rounded, 2 to 32; then X:1, ceil(X/2):2, ceil(3X/8):3, without the rules another one implies.
+	static std::vector<DerepCopyRule> autoCopyRules(const DerepRunStats& stats);
+	static std::string copyRulesText(const std::vector<DerepCopyRule>& rules);
+private:
+	void setCopyRules(const std::vector<DerepCopyRule>& rules);
 	//int passedSize;
 	int tmpCnt;
 	int curBCoffset;

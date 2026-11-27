@@ -531,6 +531,41 @@ case(min_derep_copies_rules => sub {
     }
 });
 
+case(min_derep_copies_auto => sub {
+    my ($d) = @_;
+    my $r = rng(11);
+    my $o = opts($d, "minSeqLength\t100\nmaxSeqLength\t1000\nminAvgQuality\t20\nmaxAmbiguousNT\t0\n");
+    # (reads per sample of A..E, expected rule, passing): fewer than 100 parents, so the tail counts as 0.005 and
+    # X = 6 sqrt(reads a sample / 10,000) * 2: 3 samples of 15 reads -> 2:1; one sample of 1,000 reads -> X 3.8, 4:1,2:2
+    my @runs = ([[[6, 4, 2, 1, 0], [4, 3, 0, 0, 1], [5, 2, 0, 0, 0]], '2:1', 'ABC'],
+                [[[600, 392, 4, 3, 1]], '4:1,2:2', 'ABC']);
+    for my $index (0 .. $#runs) {
+        my ($samples, $rule, $want) = @{ $runs[$index] };
+        my $out = "$d/run$index";
+        mkdir($out) or die "Cannot create $out: $!\n";
+        my %seqs = map { $_ => dna($r, 150) } qw(A B C D E);
+        my $maptext = "#SampleID\tfastqFile\n";
+        for my $s (0 .. $#$samples) {
+            my @recs;
+            for my $k (0 .. 4) {
+                my $key = (qw(A B C D E))[$k];
+                push @recs, ["S${s}_${key}_$_", $seqs{$key}, 'I' x 150] for 0 .. $samples->[$s][$k] - 1;
+            }
+            write_text("$out/S$s.fq", fq(@recs));
+            $maptext .= "S$s\tS$s.fq\n";
+        }
+        write_text("$out/map.tsv", $maptext);
+        my (undef, $console) = run($out, '-i_path', $out, '-map', "$out/map.tsv", '-options', $o, '-o_fastq', 'o.fq',
+            '-o_dereplicate', 'derep.fna', '-min_derep_copies', 'auto', '-sample_sep', '___');
+        check(index($console, "Dereplication rule auto $rule: ") >= 0, "run $index: rule $rule not logged:\n" . tail($console, 1500));
+        check(index(read_text("$out/run.dereplication.log"), "auto $rule: ") >= 0,
+              "run $index: rule $rule not in the dereplication log");
+        (my $joined = read_text("$out/derep.fna")) =~ s/\n//g;
+        my $got = join '', sort grep { index($joined, $seqs{$_}) >= 0 } keys %seqs;
+        check($got eq $want, "run $index (auto $rule): passing $got, expected $want");
+    }
+});
+
 # ---------------------------------------------------------------- orientation detection
 
 sub mixed_orientation_fixture {

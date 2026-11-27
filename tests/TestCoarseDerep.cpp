@@ -3,6 +3,7 @@
 #include "Filters.h"
 #include "containers.h"
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1629,6 +1630,44 @@ void testParallelOutputSort(const std::string& base) {
         check(written[i] == expected[i].first, "Output order is count descending, then key ascending");
     }
 }
+// -min_derep_copies auto: the run's numbers (parents, error level, tail) and the rule they give.
+void testAutoCopyRules() {
+    auto rule = [](double depth, double tail) {
+        Dereplicate::DerepRunStats stats; stats.meanDepth = depth; stats.tail = tail;
+        return Dereplicate::copyRulesText(Dereplicate::autoCopyRules(stats));
+    };
+    check(rule(100000, 0.4) == "2:1", "Diverse deep run: 2:1, got " + rule(100000, 0.4));
+    check(rule(10000, 0.0075) == "8:1,4:2,3:3", "X 8: the old default, got " + rule(10000, 0.0075));
+    check(rule(10000, 0.015) == "4:1,2:2", "X 4: 2:3 implied by 2:2, got " + rule(10000, 0.015));
+    check(rule(40000, 0.04) == "3:1,2:2", "X 3, got " + rule(40000, 0.04));
+    check(rule(1e6, 0.0) == "32:1,16:2,12:3", "Capped at 32 (tail floor 0.005), got " + rule(1e6, 0.0));
+    check(rule(0, 0.0) == "2:1", "Empty run: 2:1, got " + rule(0, 0.0));
+    // 120 parents far apart (counts 1000 down to 881), an error of the first (10 reads, under 1000/20) and a second
+    // copy of the second (100 reads: no error, not a parent either)
+    std::mt19937_64 rng(2026112701);
+    std::vector<std::string> seqs;
+    std::vector<std::pair<std::string, uint64_t>> owned;
+    for (uint64_t i = 0; i < 120; ++i) {
+        seqs.push_back(randomSequence(rng, 150));
+        owned.emplace_back(seqs.back(), 1000 - i);
+    }
+    std::string error = seqs[0], copy = seqs[1];
+    mutate(error[40]); mutate(copy[70]);
+    owned.emplace_back(copy, 100); owned.emplace_back(error, 10);
+    std::stable_sort(owned.begin(), owned.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::vector<std::pair<std::string_view, uint64_t>> keys(owned.begin(), owned.end());
+    const auto stats = Dereplicate::measureDerepRun(keys, 4);
+    uint64_t top = 0, tail = 0;
+    for (uint64_t i = 0; i < 120; ++i) { (i < 100 ? top : tail) += 1000 - i; }
+    check(stats.parents == 100 && stats.wideParents == 120, "Parents: 100 top, 120 in all, got " +
+        std::to_string(stats.parents) + " and " + std::to_string(stats.wideParents));
+    check(stats.reads == top + tail + 110 && stats.samples == 4 && stats.uniques == 122, "Run totals");
+    check(std::abs(stats.errorPerRead - 10.0 / top) < 1e-12, "Error level: the first parent's error alone");
+    check(std::abs(stats.tail - static_cast<double>(tail) / top) < 1e-12, "Tail: parents 101-120 per top read");
+    check(std::abs(stats.meanDepth - static_cast<double>(stats.reads) / 4) < 1e-9, "Depth a sample");
+    const auto narrow = Dereplicate::measureDerepRun(keys, 4, 100, 20.0, 100);
+    check(narrow.wideParents == 100 && narrow.tail == 0.0, "wideParents 100: no tail");
+}
 int main() {
     ini_DNAconstants();
     OptContainer globalOptions; setGlobalOptContainer(&globalOptions);
@@ -1639,7 +1678,7 @@ int main() {
         testCoarsePartitions((directory / "partitions").string());
         testPairedVariants(); testPairedCandidateOracle(); testPairedOutput((directory / "pairs").string());
         testSeedsAndThresholds(); testDiffs(); testDifferenceCodec(); testUnifiedCounts(); testUnifiedVariantCounts(); testIndexAgainstExhaustive(); testAmpliconSeedPruning(); testRepresentativeAndFixedAnchor(); testRefinement();
-        testSnapshotCommits();
+        testSnapshotCommits(); testAutoCopyRules();
         testParallelVariantSnapshot(); testParallelGlobalDerep((directory / "parallel-global").string());
         testParallelOutputSort((directory / "parallel-sort").string());
         testIntegration((directory / "run").string());

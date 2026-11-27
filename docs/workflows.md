@@ -65,7 +65,7 @@ sdm -i_fastq reads.fastq -options sdm_options.txt -o_dereplicate dereplicated.fn
 | `-o_dereplicate <file>` | Dereplicated sequence output. |
 | `-derep_format <fa or fq>` | FASTA (default) or FASTQ output. |
 | `-derep_map <file>` | Read the dereplication abundance map during seed extension; preprocessing writes it beside `-o_dereplicate`. |
-| `-min_derep_copies <rule>` | Minimum abundance required to retain a sequence. |
+| `-min_derep_copies <rule or auto>` | Minimum abundance required to retain a sequence; `auto` sets it from the run's depth and diversity. |
 | `-dere_size_fmt <0 or 1>` | `0` uses `size=X;` abundance headers; `1` uses `_X`. |
 | `-derepSrchLen <n>` | Explicit search length; see the interaction with prefix mode below. Overrides the options-file value. |
 | `-derepPrefix <auto or 0 or 1>` | Automatic (default), legacy exact keys, or forced 100% prefix matching. |
@@ -73,6 +73,12 @@ sdm -i_fastq reads.fastq -options sdm_options.txt -o_dereplicate dereplicated.fn
 | `-derep_reserve <n>` | Reserve capacity for sequence groups. |
 
 A bare number such as `8` retains sequences with at least 8 copies in total across all samples. A rule `X:Y` requires at least X copies in total, found in at least Y samples: `10:1,3:3` retains sequences with at least 10 copies **or** at least three copies spread over at least three samples (1+1+1 passes). sdm 3.55-3.66 read `X:Y` as X copies in each of Y samples; 3.67 restores the meaning of 3.54 and earlier, which LotuS' default `8:1,4:2,3:3` relies on. Separate rules with `,` (or `;`); a sequence passes if any rule holds. The mapping file also accepts a sample-specific `derepMin` value.
+
+`-min_derep_copies auto` (sdm 3.68, LotuS3's default) sets the rule from the run itself once all reads are dereplicated. Parents are the most abundant uniques that are no substitution away from a more abundant unique; the *tail* is the reads of the 101st to 1000th parent per read of the top 100 (about 0.01 in mock communities, 0.05 in a gut-like community, 0.2-0.4 in diverse soil-like ones; sequencing and PCR errors hardly move it). With the mean reads per sample as depth:
+
+X = 6 × √(depth / 10,000) × 0.01 / max(tail, 0.005), rounded and kept between 2 and 32,
+
+and the rule is `X:1,⌈X/2⌉:2,⌈3X/8⌉:3`, without any rule that another one implies (X = 8 gives `8:1,4:2,3:3`, X = 2 gives `2:1`). Diverse runs keep every sequence seen twice at any depth; simple, deep runs (mocks, defined communities) need more reads, because contaminants and cross-talk otherwise become OTUs. The formula was fitted for 97% OTUs in LotuS3's seeding study (`benchmarks/seeding.py`); the error level did not move the best rule. The log and stderr name the rule and the numbers it came from.
 
 Each dereplicate is keyed on the sequence it is written as, so no output file repeats a sequence. With paired input that is R1 (up to the search length); pairs are still merged to pick the representative pair. Only `-merge_pairs_derep 1` keys merged pairs on their consensus, which is then written to the `.merg` output. `-noSearchWithMerge` keeps R1 keys in that case too.
 

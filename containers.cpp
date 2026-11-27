@@ -19,11 +19,15 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <deque>
 #include <future>
 #include <limits>
 #include <filesystem>
 #include <sstream>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include "OutputFileStream.h"
 #include <mutex>
 #include "Common.h"
@@ -752,7 +756,11 @@ Dereplicate::Dereplicate(OptContainer* cmdArgs, Filters* mf):
 		b_derepPerSR = true;
 	}
 
-	if (runtimeOpts.hasMinDerepCopies) {
+	if (runtimeOpts.hasMinDerepCopies && runtimeOpts.minDerepCopies == "auto") {
+		// the rule comes from the run itself once every read is dereplicated (setAutoCopyRules in writeDereplDNA)
+		autoCopyRules_ = true;
+		minCopiesStr = "auto";
+	} else if (runtimeOpts.hasMinDerepCopies) {
 		minCopiesStr = runtimeOpts.minDerepCopies;
 		string x = runtimeOpts.minDerepCopies;
 		std::replace(x.begin(), x.end(), ';', ','); // "8:1;3:4" is accepted like "8:1,3:4"
@@ -776,19 +784,7 @@ Dereplicate::Dereplicate(OptContainer* cmdArgs, Filters* mf):
 		}
 		if (minCopyRules.empty()) { minCopyRules.push_back(DerepCopyRule{ 0, 0 }); }
 	}
-
-	// Smallest total count any rule can pass with (-1: some rule accepts everything).
-	minCopiesFastFailThreshold = -1;
-	for (const DerepCopyRule& rule : minCopyRules) {
-		const int64_t needed = rule.copies <= 0 ? 0 : std::max<int64_t>(rule.copies, rule.samples);
-		if (needed <= 0) {
-			minCopiesFastFailThreshold = -1;
-			break;
-		}
-		if (minCopiesFastFailThreshold == -1 || needed < minCopiesFastFailThreshold) {
-			minCopiesFastFailThreshold = needed;
-		}
-	}
+	setCopyRules(minCopyRules);
 	// set up output format of dereplication:
 	if (runtimeOpts.hasDerepFormat) {
 		auto res = runtimeOpts.derepFormat;
@@ -1774,6 +1770,28 @@ string Dereplicate::writeDereplDNA(Filters* mf, string SRblock) {
     sortOnPool(dereplicated_dnas, [](const auto& left, const auto& right) {
         return left.count != right.count ? left.count > right.count : left.key < right.key;
     }, sortPool);
+    if (autoCopyRules_) {  // -min_derep_copies auto: the rule from this run's depth and diversity
+        std::vector<std::pair<std::string_view, uint64_t>> keys;
+        keys.reserve(dereplicated_dnas.size());
+        for (const auto& group : dereplicated_dnas) { keys.emplace_back(group.key, group.count); }
+        const DerepRunStats stats = measureDerepRun(keys, barcode_number_to_sample_id_.size());
+        const std::vector<DerepCopyRule> rules = autoCopyRules(stats);
+        setCopyRules(rules);
+        std::ostringstream why;
+        why.precision(3);
+        why << "auto " << copyRulesText(rules) << ": " << stats.reads << " reads in " << stats.samples
+            << " samples (" << stats.meanDepth << " a sample), tail " << stats.tail;
+        if (stats.wideParents > stats.parents) {
+            why << " (reads of parents " << stats.parents + 1 << "-" << stats.wideParents << " per read of the top "
+                << stats.parents << ")";
+        } else {
+            why << " (" << stats.parents << " parents only)";
+        }
+        why << ", " << stats.errorPerRead << " error reads per parent read, " << stats.singletonShare
+            << " of reads in singletons";
+        minCopiesStr = why.str();
+        cerr << "Dereplication rule " << minCopiesStr << "\n";
+    }
 	size_t passedSize = 0; size_t notPassedSize = 0; size_t passed_hits(0);
 	size_t passedMerge(0);
 	//bool thrHit = false;
@@ -2327,6 +2345,121 @@ bool Dereplicate::pass_deprep_conditions(shared_ptr<DNAunique> d) {
 		}
 	}
 	return false;
+}
+
+void Dereplicate::setCopyRules(const std::vector<DerepCopyRule>& rules) {
+	minCopyRules = rules;
+	if (minCopyRules.empty()) { minCopyRules.push_back(DerepCopyRule{ 0, 0 }); }
+	// Smallest total count any rule can pass with (-1: some rule accepts everything).
+	minCopiesFastFailThreshold = -1;
+	for (const DerepCopyRule& rule : minCopyRules) {
+		const int64_t needed = rule.copies <= 0 ? 0 : std::max<int64_t>(rule.copies, rule.samples);
+		if (needed <= 0) {
+			minCopiesFastFailThreshold = -1;
+			break;
+		}
+		if (minCopiesFastFailThreshold == -1 || needed < minCopiesFastFailThreshold) {
+			minCopiesFastFailThreshold = needed;
+		}
+	}
+}
+
+std::string Dereplicate::copyRulesText(const std::vector<DerepCopyRule>& rules) {
+	std::string out;
+	for (const DerepCopyRule& rule : rules) {
+		if (!out.empty()) { out += ","; }
+		out += std::to_string(rule.copies);
+		if (rule.samples > 0) { out += ":" + std::to_string(rule.samples); }
+	}
+	return out;
+}
+
+Dereplicate::DerepRunStats Dereplicate::measureDerepRun(
+	const std::vector<std::pair<std::string_view, uint64_t>>& keys, size_t samples, size_t topParents, double skew,
+	size_t wideParents) {
+	DerepRunStats stats;
+	stats.samples = samples;
+	stats.uniques = keys.size();
+	std::unordered_map<std::string_view, uint64_t> count;
+	count.reserve(keys.size());
+	uint64_t singletonReads = 0;
+	for (const auto& [key, n] : keys) {
+		stats.reads += n;
+		if (n == 1) { singletonReads += n; }
+		count.emplace(key, n);
+	}
+	stats.meanDepth = samples > 0 ? static_cast<double>(stats.reads) / static_cast<double>(samples) : 0.0;
+	stats.singletonShare = stats.reads > 0 ? static_cast<double>(singletonReads) / static_cast<double>(stats.reads) : 0.0;
+	// Parents: the most abundant uniques no substitution from a more abundant one (a genome's 16S copies one base apart
+	// are both parents); their errors: the uniques one substitution away with under 1/skew of the parent's reads.
+	// The top topParents give the error level; the reads of the next ones, up to wideParents, the tail: the reads in
+	// rare sequence types (low in mocks and simple communities, high in diverse ones), which errors hardly move.
+	wideParents = std::max(wideParents, topParents);
+	std::unordered_set<std::string_view> taken;
+	std::string variant;
+	uint64_t parentReads = 0, errorReads = 0, tailReads = 0;
+	static const char kBases[4] = { 'A', 'C', 'G', 'T' };
+	std::vector<std::string_view> neighbours;
+	for (const auto& [key, n] : keys) {
+		if (stats.wideParents >= wideParents) { break; }
+		if (taken.count(key)) { continue; }
+		bool child = false;
+		uint64_t near = 0;
+		neighbours.clear();
+		variant.assign(key);
+		for (size_t i = 0; i < variant.size() && !child; ++i) {
+			const char base = variant[i];
+			for (char alt : kBases) {
+				if (alt == base) { continue; }
+				variant[i] = alt;
+				auto it = count.find(std::string_view(variant));
+				if (it != count.end()) {
+					if (it->second > n) { child = true; break; }
+					if (static_cast<double>(it->second) * skew < static_cast<double>(n)) { near += it->second; }
+					neighbours.push_back(it->first);  // the map's own key: it outlives `variant`
+				}
+			}
+			variant[i] = base;
+		}
+		if (child) { continue; }
+		if (++stats.wideParents <= topParents) {
+			++stats.parents;
+			parentReads += n;
+			errorReads += near;
+		} else {
+			tailReads += n;
+		}
+		taken.insert(neighbours.begin(), neighbours.end());
+	}
+	stats.errorPerRead = parentReads > 0 ? static_cast<double>(errorReads) / static_cast<double>(parentReads) : 0.0;
+	stats.tail = parentReads > 0 ? static_cast<double>(tailReads) / static_cast<double>(parentReads) : 0.0;
+	return stats;
+}
+
+std::vector<Dereplicate::DerepCopyRule> Dereplicate::autoCopyRules(const DerepRunStats& stats) {
+	// Fitted in LotuS3's seeding study (benchmarks/seeding.py: simulated gut, soil and mixed communities at 10k-400k
+	// reads a sample, three PCR error levels, with contaminants; real mocks at 4k-1.5M reads), for 97% OTUs: diverse
+	// runs (tail 0.15-0.4) want X = 2 at any depth; simple ones (gut 0.05, mocks 0.01) a higher X as depth grows, as
+	// contaminants and cross-talk then pass a low rule. The error level did not move the best rule.
+	const double tail = std::max(stats.tail, 0.005);
+	const double x = 6.0 * std::sqrt(std::max(stats.meanDepth, 0.0) / 10000.0) * 0.01 / tail;
+	const int64_t X = std::clamp<int64_t>(std::llround(x), 2, 32);
+	const std::vector<DerepCopyRule> family = { DerepCopyRule{ X, 1 }, DerepCopyRule{ (X + 1) / 2, 2 },
+		DerepCopyRule{ (3 * X + 7) / 8, 3 } };
+	// A rule X:Y passes at least max(X, Y) reads in >= Y samples; drop it if a looser one (fewer samples, no more reads)
+	// already passes all of those.
+	std::vector<DerepCopyRule> rules;
+	for (const DerepCopyRule& rule : family) {
+		bool implied = false;
+		for (const DerepCopyRule& kept : rules) {
+			if (kept.samples <= rule.samples && kept.copies <= std::max<int64_t>(rule.copies, rule.samples)) {
+				implied = true;
+				break;
+			}
+		}
+		if (!implied) { rules.push_back(rule); }
+	}
+	return rules;
 }
 
 void writeLog(string& logf) {
