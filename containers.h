@@ -458,6 +458,11 @@ public:
 	bool usesPrefixDereplication() const { return prefixMode_; }
     bool usesCoarseDereplication() const { return coarse_ != nullptr; }
     size_t coarsePartitionCount() const { return coarse_ ? shards_.size() : 0; }
+    // Byte budget for the deferred reads of variant-retaining modes, all shards
+    // together (default kDeferredEvidenceBytes). Set before adding reads.
+    void setDeferredEvidenceBudget(uint64_t bytes) {
+        deferredEvidenceBytesPerShard_ = bytes / std::max<size_t>(1, shards_.size());
+    }
 
 	// Ordered admission (several workers). The reader numbers read blocks in
 	// input order (reserveBlock); a worker brackets its processing of a block
@@ -584,9 +589,13 @@ private:
     static constexpr size_t kDeferredKeyCap = 4000000; // all shards together, ~85 MB
     // Variant-retaining modes must record a recovered read as an exact variant,
     // so they keep the (already allocated) reads, up to a fixed byte budget.
+    // Like the key cap, the budget is split evenly over the shards: shards run
+    // concurrently, so a shared budget would keep whichever reads reached it
+    // first. Each shard applies its reads in input order, so what it keeps is
+    // independent of scheduling. Keys spread evenly over the shards by hash.
     struct DeferredEvidence { std::shared_ptr<DNA> dna, dna2, merged; int sample; };
-    static constexpr uint64_t kDeferredEvidenceBytes = uint64_t(64) << 20;
-    std::atomic<uint64_t> deferredEvidenceBytes_{0};
+    static constexpr uint64_t kDeferredEvidenceBytes = uint64_t(64) << 20; // all shards together
+    uint64_t deferredEvidenceBytesPerShard_ = kDeferredEvidenceBytes;
     static uint64_t deferredKeyHash(std::string_view key) { return robin_hood::hash<std::string_view>{}(key); }
     struct Shard {
         std::mutex mutex;
@@ -597,6 +606,7 @@ private:
         RejectedTallies rejectedTallies;
         DeferredCounts deferredCounts;
         robin_hood::unordered_node_map<uint64_t, std::vector<DeferredEvidence>> deferredEvidence;
+        uint64_t deferredEvidenceBytes = 0; // of this shard's budget
         std::unique_ptr<CoarseDereplication> coarse;
         struct AdmissionStats {
             uint64_t high = 0, mid = 0, failed = 0, unmatched = 0, deferred = 0, published = 0, mergedKeys = 0;

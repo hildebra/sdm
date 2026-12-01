@@ -455,17 +455,18 @@ void Dereplicate::apply_pending_entry(const PendingDerepEntry& pending, Shard& s
         } else if (!known) {
             bool kept;
             if (retainsVariants()) {
-                // The reads themselves (already allocated), within a byte budget.
+                // The reads themselves (already allocated), within this shard's
+                // share of the byte budget.
                 auto bytes = [](const shared_ptr<DNA>& d) -> uint64_t {
                     return d ? sizeof(DNA) + 2 * uint64_t(d->mem_length()) + 2 * d->getId().size() : 0;
                 };
                 const uint64_t size = bytes(pending.dna) + bytes(pending.dna2) + bytes(pending.dna_merged);
-                kept = deferredEvidenceBytes_.fetch_add(size, std::memory_order_relaxed) + size <= kDeferredEvidenceBytes;
+                kept = shard.deferredEvidenceBytes + size <= deferredEvidenceBytesPerShard_;
                 if (kept) {
+                    shard.deferredEvidenceBytes += size;
                     shard.deferredEvidence[deferredKeyHash(pending.srchSeq)].push_back(
                         DeferredEvidence{pending.dna, pending.dna2, pending.dna_merged, pending.sample_id});
                 }
-                else { deferredEvidenceBytes_.fetch_sub(size, std::memory_order_relaxed); }
             }
             else {
                 // Sample counts only, under a key hash, in a capped table.
@@ -854,6 +855,7 @@ Dereplicate::Dereplicate(OptContainer* cmdArgs, Filters* mf):
     // FASTQ output keep the read (as before). Exact-key mode keeps counts only.
     deferCountsOnly_ = b_derep_as_fasta_ && !(coarse_ && (coarse_->storesQualities() || coarse_->storesDiffs()));
     deferredKeyCapPerShard_ = std::max<size_t>(1, kDeferredKeyCap / std::max<size_t>(1, shards_.size()));
+    setDeferredEvidenceBudget(kDeferredEvidenceBytes);
 }
 
 Dereplicate::~Dereplicate() {
@@ -1355,7 +1357,6 @@ void Dereplicate::clear_shards() {
     // Caller holds LifecyclePause. Freeing the dereplication tables is a large
     // part of the end of a run; shards are independent, so free them
     // concurrently on the otherwise idle workers.
-    deferredEvidenceBytes_.store(0, std::memory_order_relaxed);
     auto clearOne = [this](size_t i) {
         auto& shard = *shards_[i];
         std::lock_guard<std::mutex> guard(shard.mutex);
@@ -1364,6 +1365,7 @@ void Dereplicate::clear_shards() {
         shard.rejectedTallies.clear();
         shard.deferredCounts.clear();
         shard.deferredEvidence.clear();
+        shard.deferredEvidenceBytes = 0;
         if (shard.coarse) { shard.coarse->clear(); }
         shard.admission = {};
     };
@@ -2228,8 +2230,11 @@ string Dereplicate::writeDereplDNA(Filters* mf, string SRblock) {
         report += string(prefixMode_ ? "Prefix matching: " : "Exact-key matching: ") + formatCount64(recovered) +
             " non-passing reads recovered into passing groups (deferred reads without a passing group are dropped)\n";
         if (admission.deferredDropped > 0) {
+            // Either limit is split evenly over the shards (keys spread evenly by hash).
             report += string("Deferred table full (") + (retainsVariants() ?
-                formatCount64(kDeferredEvidenceBytes >> 20) + " MiB of retained reads" : formatCount64(kDeferredKeyCap) + " keys") + "): " +
+                formatCount64((deferredEvidenceBytesPerShard_ * shards_.size()) >> 20) + " MiB of retained reads" :
+                formatCount64(kDeferredKeyCap) + " keys") +
+                (shards_.size() > 1 ? " in " + to_string(shards_.size()) + " equal partitions" : string()) + "): " +
                 formatCount64(admission.deferredDropped) + " non-passing reads with new keys not kept (counted as unmatched)\n";
         }
     }

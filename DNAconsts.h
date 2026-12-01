@@ -232,7 +232,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //      of the 101st to 1000th most abundant parents, uniques no substitution from a more abundant one, per read of the
 //      top 100; at least 0.005). Diverse runs get 2:1, simple deep ones (mocks) up to 32:1,16:2,12:3. Fitted in
 //      LotuS3's seeding study for 97% OTUs; sdm's log and stderr name the rule and its numbers.
-static const char* sdm_version = "3.68";
+//3.69: 1.12.26: 97% coarse derep with retained qualities/differences is identical on any -threads >= 2 again:
+//      the 64 partitions shared one 64 MiB budget for deferred failed reads, so which ones were kept (and
+//      recovered into .map/.rest/HQ variants) depended on timing. Each partition now has its own share.
+static const char* sdm_version = "3.69";
 static const char* sdm_status = "beta";
 
 

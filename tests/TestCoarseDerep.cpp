@@ -1596,6 +1596,77 @@ void testParallelGlobalDerep(const std::string& base) {
     }
     check(run(4, base + "_unordered", false) == serial, "One producer's unordered global-index batches match the serial output");
 }
+// 97% partitions with retained qualities keep failed reads of new keys, within a
+// byte budget, until a passing copy can take them at output. Partitions apply
+// their reads concurrently, so a budget they shared kept whichever reads reached
+// it first, and the recovered counts (.map, .rest, HQ variants) changed from run
+// to run. With one share per partition the output is the same at any worker count.
+void testPartitionedDeferredBudget(const std::string& base) {
+    std::mt19937_64 rng(2026100901);
+    constexpr size_t fragments = 4096, lag = 512;
+    std::vector<std::pair<std::string, std::string>> pool;
+    for (size_t i = 0; i < fragments; ++i) { pool.emplace_back(randomSequence(rng, 200), randomSequence(rng, 200)); }
+    // A failed copy of every fragment, then (lag reads later) a passing copy:
+    // each failed copy is deferred, and recovered only if its partition kept it.
+    struct Read { size_t fragment; bool pass; };
+    std::vector<Read> reads;
+    for (size_t i = 0; i < fragments + lag; ++i) {
+        if (i < fragments) { reads.push_back({i, false}); }
+        if (i >= lag) { reads.push_back({i - lag, true}); }
+    }
+    auto read = [&](const Read& r, bool mate) {
+        return readDNA(mate ? pool[r.fragment].second : pool[r.fragment].first, r.pass ? 30 : 20, int(r.fragment % 2), r.pass);
+    };
+    // Room for about half of the failed copies (as Dereplicate sizes a kept pair).
+    auto bytes = [](const std::shared_ptr<DNA>& d) { return sizeof(DNA) + 2 * uint64_t(d->mem_length()) + 2 * d->getId().size(); };
+    const uint64_t budget = fragments / 2 * (bytes(read(reads[0], false)) + bytes(read(reads[0], true)));
+    auto run = [&](int threads, const std::string& stem) {
+        auto opts = options(stem);
+        opts["-derepStoreQuals"] = "1"; opts["-derepIdentity"] = "97"; opts["-derepCoarseClusters"] = "0";
+        opts["-derepPrefix"] = "0"; // exact keys: prefix mode keeps every deferred read
+        opts["-min_derep_copies"] = "2"; opts["-threads"] = std::to_string(threads);
+        Filters filters(&opts); filters.setPaired() = 2; filters.SampleID = {"A", "B"};
+        filters.collectStatistics[0]->BarcodeDetected.assign(2, -1); filters.collectStatistics[0]->BarcodeDetectedFail.assign(2, 0);
+        Dereplicate derep(&opts, &filters); derep.BCnamesAdding(&filters);
+        check(derep.coarsePartitionCount() == 64, "Several workers use independent coarse partitions");
+        derep.setDeferredEvidenceBudget(budget);
+        constexpr size_t kBlock = 37;
+        const size_t blocks = (reads.size() + kBlock - 1) / kBlock;
+        std::vector<uint64_t> numbers(blocks);
+        for (auto& number : numbers) { number = derep.reserveBlock(); } // the reader numbers blocks in input order
+        std::vector<size_t> claims(blocks);
+        for (size_t i = 0; i < blocks; ++i) { claims[i] = i; }
+        std::shuffle(claims.begin(), claims.end(), std::mt19937_64(threads));
+        std::atomic<size_t> next{0};
+        auto worker = [&](unsigned seed) {
+            std::mt19937_64 jitter(seed);
+            for (size_t claim; (claim = next.fetch_add(1)) < blocks;) {
+                const size_t block = claims[claim];
+                derep.beginBlock(numbers[block]);
+                for (size_t i = block * kBlock; i < std::min(reads.size(), (block + 1) * kBlock); ++i) {
+                    derep.addDNA(read(reads[i], false), read(reads[i], true));
+                }
+                if (jitter() % 3 == 0) { std::this_thread::yield(); }
+                derep.endBlock();
+            }
+        };
+        std::vector<std::thread> workers;
+        for (int t = 0; t < threads; ++t) { workers.emplace_back(worker, unsigned(t + 1)); }
+        for (auto& thread : workers) { thread.join(); }
+        const auto report = derep.writeDereplDNA(&filters, "");
+        const auto recovered = report.find("Exact-key matching: ");
+        check(recovered != std::string::npos && report.find("Deferred table full") != std::string::npos,
+            "The budget keeps some failed copies, not all");
+        std::vector<std::string> files{report.substr(recovered, report.find('\n', recovered) - recovered)};
+        check(files[0].find("matching: 0 ") == std::string::npos, "Kept failed copies are recovered");
+        for (const char* suffix : {".fq", ".fq.rest", ".map", ".1.hq.fq", ".2.hq.fq"}) { files.push_back(fileText(stem + suffix)); }
+        return files;
+    };
+    const auto first = run(2, base + "_t2");
+    for (int threads : {4, 8, 8}) {
+        check(run(threads, base + "_t" + std::to_string(threads)) == first, "Deferred reads kept are independent of the worker count");
+    }
+}
 // More output groups than the parallel output sort's threshold (2 x 16384; about
 // five sorted runs here, so the pairwise merge carries an odd run), with many equal
 // counts: the written order must be count descending, then key ascending, exactly
@@ -1680,6 +1751,7 @@ int main() {
         testSeedsAndThresholds(); testDiffs(); testDifferenceCodec(); testUnifiedCounts(); testUnifiedVariantCounts(); testIndexAgainstExhaustive(); testAmpliconSeedPruning(); testRepresentativeAndFixedAnchor(); testRefinement();
         testSnapshotCommits(); testAutoCopyRules();
         testParallelVariantSnapshot(); testParallelGlobalDerep((directory / "parallel-global").string());
+        testPartitionedDeferredBudget((directory / "deferred-budget").string());
         testParallelOutputSort((directory / "parallel-sort").string());
         testIntegration((directory / "run").string());
         testRefinementOutput((directory / "refine").string());

@@ -332,8 +332,9 @@ for both builds. At 6 threads the derep outputs of `apong_fa` and `apong_fq` are
   coarse partitions are identical for any thread count ≥ 2.
 - **Not caused by** the prototype; the unmodified build shows it.
 - **Cause and fix:** a separate session found the cause the same day: one deferred-read byte budget
-  shared by all shards. It moved the budget to each shard. That fix is described in
-  `multithreading-fixes.md` ("Fix 2026-10-09") in that session's worktree, and is not yet in this tree.
+  shared by all shards. Each shard now has its own share, and 2–8 threads give identical output;
+  see [multithreading-fixes.md](multithreading-fixes.md#fix-2026-12-01-deferred-read-budget-per-partition)
+  (landed 2026-12-01).
 - **`apong_id100`:** only the "bounded comparisons" counter varies, which is expected for snapshot
   probes.
 

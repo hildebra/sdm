@@ -96,7 +96,10 @@ Checks:
 - **97% coarse (`apong_coarse`):** identical at 2, 4 and 8 threads.
   - One thread uses the global index by design, so in general it can choose
     different representatives.
-  - On apong its output still matches the 8-thread output.
+  - On apong its output still matched the 8-thread output at the time. Since the
+    deferred-read budget, one thread keeps a slightly different set of deferred reads.
+  - That budget made 2–8 threads differ from run to run until 2026-12-01, see
+    [the fix](#fix-2026-12-01-deferred-read-budget-per-partition).
 - **Regression tests:** `multithreaded_derep_is_deterministic` in
   `tests/test_regressions_cli.pl` compares the derep outputs at 1/4/8/8 threads, with
   failed reads ahead of their passing copies. `testSnapshotCommits` in
@@ -427,6 +430,44 @@ Tool: `.claude/archive/gz-port-2026-10/tools/rot_bench.sh`.
 Splitting output files with `-o_fastq_noBC` crashed (segfault, 3.65 and before): the
 switch to the next file closed the no-barcode files and never reopened them. They now
 stay open for the run.
+
+## Fix 2026-12-01: deferred-read budget per partition
+
+- **Problem** (found 2026-10-09, still present in 3.68).
+  - The deferred-read change ([derep-audit.md](derep-audit.md), finding 1) keeps
+    failed reads of unknown keys for recovery at output.
+  - In the variant-retaining modes (`-derepStoreQuals`/`-derepStoreDiffs`) it keeps the
+    reads themselves within one 64 MiB budget, which all 64 partitions shared through
+    an atomic counter.
+  - Partitions run concurrently, so which reads fit before the budget was full
+    depended on timing.
+  - In 3.68, identical `apong_coarse` runs (97%, retained qualities) at 2–8 threads
+    recovered 1,522–1,524 reads, and `.map`, `.rest` and both `.hq.fq` files differed.
+  - `apong_id100` was not affected: it has one global partition and one committer.
+- **Fix.** Each partition gets its own 1 MiB share (`Shard::deferredEvidenceBytes`),
+  as the deferred-key cap already did. A partition applies its reads in input order,
+  so what it keeps no longer depends on the others.
+  - Keys go to partitions by hash, so the shares fill evenly: apong keeps 38,842
+    deferred reads instead of 38,902.
+  - Memory stays bounded by the same 64 MiB in total.
+  - One thread has one partition with the whole budget, and its output is unchanged.
+- **Checks on apong.**
+  - 12 `apong_coarse` runs (2, 4, 6 and 8 threads, 3 each) write byte-identical
+    output, including the mid-quality files, with 1,518 reads recovered.
+  - The 1-thread output is byte-identical to 3.68.
+  - Speed and memory are unchanged. Old and new ran at the same time, pinned to
+    separate vCPU sets at 3 threads each: over 6 pairs the median old/new wall ratio
+    was 1.00 (0.99–1.01), with equal CPU time and peak RSS (about 471 MB).
+- **Test suites.**
+  - `make test` passes 27/27.
+  - TSan and ASan/UBSan report nothing on `TestCoarseDerep`.
+- **Regression test.** `testPartitionedDeferredBudget` in `tests/TestCoarseDerep.cpp`
+  (it sets a small budget with `Dereplicate::setDeferredEvidenceBudget`).
+  - Each fragment's failed copy comes before its passing copy, and the budget holds
+    about half of the failed copies.
+  - Output at 2, 4, 8 and 8 workers must be identical.
+  - With the shared budget restored it failed 3 of 3 runs.
+- **Tools.** `.claude/archive/derep-det-2026-10/` in the main checkout.
 
 ## Open items
 

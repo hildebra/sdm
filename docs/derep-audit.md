@@ -18,7 +18,9 @@ Fixed on 2026-09-25 (verified with `TestAuditFixes` cases
   64-bit key hash (`DeferredCounts`, about 21 bytes per key, capped at 4 million keys); the
   variant-retaining modes keep the deferred reads themselves within a 64 MiB budget, since each
   counted read must become an exact variant. Beyond either cap reads count as unmatched (as in
-  3.60) and the report says so. A first version kept whole reads in every mode and added
+  3.60) and the report says so. Both caps are split evenly over the partitions; the byte budget
+  was shared until 2026-12-01, which made 97% coarse output depend on thread timing (see
+  [multithreading-fixes.md](multithreading-fixes.md#fix-2026-12-01-deferred-read-budget-per-partition)). A first version kept whole reads in every mode and added
   74 MiB (`apong_fq`) to 216 MiB (97% coarse with retained qualities) peak memory on Apong; the
   bounded version adds 1 MiB and 77 MiB. At output, deferred keys are attached to the passing
   group of the same key (`outputGroups`), counted like prefix recovery and reported as

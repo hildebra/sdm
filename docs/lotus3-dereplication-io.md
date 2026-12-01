@@ -101,7 +101,8 @@ handled in one of two ways, decided when the dereplicator admits it:
 Failed reads (no output tier) are deferred instead: attached at output to the passing group of
 their key when one appears (`Exact-key matching` / `Prefix matching: N non-passing reads
 recovered`), otherwise dropped. The deferred tables have fixed limits (4 million keys, or
-64 MiB of retained reads with `-derepStoreQuals`/`-derepStoreDiffs`); reads beyond them are
+64 MiB of retained reads with `-derepStoreQuals`/`-derepStoreDiffs`, both split evenly over the
+partitions when several workers run); reads beyond them are
 not counted, as in 3.60, and the report line `Deferred table full` gives their number. Nothing that SDM counted appears in the mid-quality files or in
 `derep.fas.rest`.
 
